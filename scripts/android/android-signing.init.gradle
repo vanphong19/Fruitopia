@@ -1,0 +1,80 @@
+// Gradle init script for Fruitopia Android builds (AGP 8.x / Gradle 8.x).
+//
+// Reads signing credentials strictly from environment variables so passwords are
+// never persisted to gradle.properties or exposed in CLI arguments.
+
+gradle.beforeProject { proj ->
+    proj.plugins.withId("com.android.application") {
+        def androidComponents = proj.extensions.findByName("androidComponents")
+        if (androidComponents == null) {
+            throw new GradleException("androidComponents extension not found on project ${proj.path}")
+        }
+
+        androidComponents.finalizeDsl { ext ->
+            def requireSigning = (System.getenv("FRUITOPIA_REQUIRE_SIGNING") ?: "true").toBoolean()
+            def signTarget = (System.getenv("FRUITOPIA_SIGN_TARGET") ?: "").trim()
+            def storeFilePath = (System.getenv("FRUITOPIA_KEYSTORE_PATH") ?: "").trim()
+            def storePass = System.getenv("FRUITOPIA_KEYSTORE_PASSWORD") ?: ""
+            def aliasName = (System.getenv("FRUITOPIA_KEYSTORE_ALIAS") ?: "").trim()
+            def keyPass = System.getenv("FRUITOPIA_KEY_PASSWORD") ?: ""
+            def versionCodeEnv = (System.getenv("FRUITOPIA_VERSION_CODE") ?: "").trim()
+            def versionNameEnv = (System.getenv("FRUITOPIA_VERSION_NAME") ?: "").trim()
+            def expectedAppId = (System.getenv("FRUITOPIA_APPLICATION_ID") ?: "").trim()
+
+            if (!expectedAppId.isEmpty() && ext.defaultConfig.applicationId != expectedAppId) {
+                throw new GradleException(
+                    "Application ID mismatch: expected '${expectedAppId}', got '${ext.defaultConfig.applicationId}'"
+                )
+            }
+
+            if (!versionCodeEnv.isEmpty()) {
+                ext.defaultConfig.versionCode = versionCodeEnv.toInteger()
+            }
+            if (!versionNameEnv.isEmpty()) {
+                ext.defaultConfig.versionName = versionNameEnv
+            }
+
+            if (!requireSigning) {
+                return
+            }
+
+            if (signTarget != "debug" && signTarget != "release") {
+                throw new GradleException(
+                    "FRUITOPIA_SIGN_TARGET must be 'debug' (staging) or 'release' (production); got '${signTarget}'"
+                )
+            }
+
+            if (storeFilePath.isEmpty() || storePass.isEmpty() || aliasName.isEmpty() || keyPass.isEmpty()) {
+                throw new GradleException(
+                    "Missing Fruitopia Android signing credentials in environment. " +
+                    "Run ./scripts/android/setup-keystores.sh or configure local signing credentials."
+                )
+            }
+
+            def ksFile = new File(storeFilePath)
+            if (!ksFile.exists() || !ksFile.isFile()) {
+                throw new GradleException("Keystore file not found: ${storeFilePath}")
+            }
+
+            def customSigning = ext.signingConfigs.maybeCreate("fruitopiaSigning")
+            customSigning.storeFile = ksFile
+            customSigning.storePassword = storePass
+            customSigning.keyAlias = aliasName
+            customSigning.keyPassword = keyPass
+            customSigning.enableV1Signing = true
+            customSigning.enableV2Signing = true
+            customSigning.enableV3Signing = true
+
+            def targetBuildType = ext.buildTypes.getByName(signTarget)
+            targetBuildType.signingConfig = customSigning
+
+            if (signTarget == "debug") {
+                targetBuildType.debuggable = true
+                targetBuildType.jniDebuggable = true
+            } else if (signTarget == "release") {
+                targetBuildType.debuggable = false
+                targetBuildType.jniDebuggable = false
+            }
+        }
+    }
+}

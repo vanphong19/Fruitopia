@@ -30,6 +30,32 @@ research/color-path-io/playwright/logs/
 *.mp4
 
 #//////////////////////////
+# Android Signing, Keystores & Credentials
+#//////////////////////////
+keystores/
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pepk
+*.pem
+*.key
+*.apk
+*.aab
+*.apks
+*.idsig
+.gradle/
+local.properties
+signing.properties
+keystore.properties
+config/android/*.local.env
+*.local.env
+.env
+.env.local
+.env.*.local
+*credentials*.json
+
+#//////////////////////////
 # Python / OS / IDE
 #//////////////////////////
 __pycache__/
