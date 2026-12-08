@@ -18,14 +18,10 @@ npm-debug.log*
 qa/dist-tests/
 qa/qa_results.json
 qa/package-lock.json
-research/color-path-io/playwright/package-lock.json
 
 #//////////////////////////
-# Heavy Media & Research Caches
+# Heavy Media
 #//////////////////////////
-research/color-path-io/videos/
-research/color-path-io/playwright/ipc/
-research/color-path-io/playwright/logs/
 *.webm
 *.mp4
 
