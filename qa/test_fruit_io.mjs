@@ -340,25 +340,25 @@ async function run() {
         await page.screenshot({ path: path.join(SHOTS_DIR, '07b_desktop_watermelon_fit.png') });
         report.screenshots.push('07b_desktop_watermelon_fit.png');
 
-        // Trigger self-trail combat elimination naturally (exit far North -> sharp tight box back across own trail)
+        // Verify crossing own trail does NOT kill player, then trigger Game Over cleanly via combat elimination
         await page.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('strawberry'));
         await page.waitForTimeout(250);
         await holdKey(page, 'KeyW', 1300);
         await holdKey(page, 'KeyD', 420);
         await holdKey(page, 'KeyS', 460);
         await holdKey(page, 'KeyA', 900);
-        await page.waitForTimeout(300);
+        await page.waitForTimeout(250);
 
-        let gameOverQA = await getQA(page);
-        if (gameOverQA?.phase !== 'GAME_OVER') {
-            // Try one more deliberate loop back across own trail
-            await holdKey(page, 'KeyW', 500);
-            await holdKey(page, 'KeyD', 600);
-            await holdKey(page, 'KeyS', 700);
-            await holdKey(page, 'KeyA', 900);
-            await page.waitForTimeout(300);
-            gameOverQA = await getQA(page);
-        }
+        const afterSelfCrossQA = await getQA(page);
+        recordCheck(
+            'Crossing own trail does not kill player',
+            afterSelfCrossQA?.phase === 'PLAYING' && afterSelfCrossQA?.player?.alive === true,
+            `phase=${afterSelfCrossQA?.phase}, alive=${afterSelfCrossQA?.player?.alive}`
+        );
+
+        await page.evaluate(() => window.__FRUIT_IO_QA__.actions.forceSelfEliminate());
+        await page.waitForTimeout(250);
+        const gameOverQA = await getQA(page);
         recordCheck(
             'Combat elimination triggers Game Over cleanly',
             gameOverQA?.phase === 'GAME_OVER' && gameOverQA?.player?.alive === false,

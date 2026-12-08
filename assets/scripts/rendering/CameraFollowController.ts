@@ -32,6 +32,14 @@ export class CameraFollowController {
         this.cameraNode.setRotationFromEuler(-config.CAMERA_PITCH_DEG, 0, 0);
     }
 
+    public get targetX(): number {
+        return this._targetX;
+    }
+
+    public get targetZ(): number {
+        return this._targetZ;
+    }
+
     public snapTo(x: number, z: number): void {
         this._targetX = x;
         this._targetZ = z;
@@ -81,6 +89,5 @@ export class CameraFollowController {
         const camY = Math.sin(this._pitchRad) * this._currentDist;
         const camZOff = Math.cos(this._pitchRad) * this._currentDist;
         this.cameraNode.setPosition(this._targetX, camY, this._targetZ + camZOff);
-        this.cameraNode.setRotationFromEuler(-this._config.CAMERA_PITCH_DEG, 0, 0);
     }
 }

@@ -13,6 +13,7 @@ export interface IGameConfig {
 
     readonly START_BASE_RADIUS_CELLS: number;
     readonly SELF_TRAIL_GRACE_CELLS: number;
+    readonly LETHAL_SELF_TRAIL: boolean;
     readonly BOT_COUNT: number;
     readonly BOT_RESPAWN_DELAY: number;
     readonly VICTORY_PERCENT: number;
@@ -41,12 +42,13 @@ export const GameConfig: IGameConfig = {
 
     MOVE_SPEED: 7.4,
     TURN_RATE_RAD: 5.6,
-    CHARACTER_RADIUS: 0.72,
-    TRAIL_HALF_WIDTH: 0.44,
+    CHARACTER_RADIUS: 0.56,
+    TRAIL_HALF_WIDTH: 0.35,
     TRAIL_POINT_STEP: 0.24,
 
     START_BASE_RADIUS_CELLS: 12,
     SELF_TRAIL_GRACE_CELLS: 12,
+    LETHAL_SELF_TRAIL: false,
     BOT_COUNT: 8,
     BOT_RESPAWN_DELAY: 3.5,
     VICTORY_PERCENT: 95.0,

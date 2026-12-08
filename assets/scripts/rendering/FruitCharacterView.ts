@@ -7,6 +7,7 @@ import {
     MeshRenderer,
     Node,
     Prefab,
+    Quat,
     Vec3,
     gfx,
     instantiate,
@@ -24,6 +25,18 @@ interface ModelFitMetrics {
     crownBaseY: number;
 }
 
+interface CompiledMeshPart {
+    mesh: Mesh;
+    materials: Material[];
+    localMat: Mat4 | null;
+}
+
+interface CompiledFruitModel {
+    fit: ModelFitMetrics;
+    parts: CompiledMeshPart[];
+    ownedMeshes: Mesh[];
+}
+
 interface CharacterVisualSlot {
     themeId: string;
     visualVersion: number;
@@ -39,18 +52,27 @@ interface CharacterVisualSlot {
     materials: Material[];
 }
 
+const CULL_HALF_X = 28;
+const CULL_NORTH_Z = -26;
+const CULL_SOUTH_Z = 16;
+const MAX_MERGED_VERTS = 60000;
+
 /**
  * Dynamically renders 3D cute fruit characters from any GLB prefab loaded into assets/resources/models/:
- * - Automatically fits arbitrary GLB bounds/pivots to balanced tabletop proportions & flush ground contact
+ * - Automatically merges same-material sub-meshes per GLB at runtime (e.g. Grape 21 -> 2 draw calls!)
+ * - Automatically fits arbitrary GLB bounds/pivots to compact, agile tabletop proportions & flush ground contact
  * - Preserves authored single- and multi-material PBR textures/colors intact (stems, leaves, faces)
- * - Rebuilds character slots automatically when bots rotate onto a different fruit on respawn
+ * - Frustum-bounds offscreen culling skips rendering & transform updates for far-offscreen bots
  * - Procedural hop, squash-stretch, forward lean (+12°), curve banking (±18°), contact shadow, chevron & #1 crown
  */
 export class FruitCharacterView {
     public readonly root: Node;
     private readonly _prefabs: Map<string, Prefab> = new Map();
-    private readonly _fitCache: Map<string, ModelFitMetrics> = new Map();
+    private readonly _compiledModels: Map<string, CompiledFruitModel> = new Map();
+    private readonly _chevronMats: Map<string, Material> = new Map();
     private readonly _slots: Map<number, CharacterVisualSlot> = new Map();
+    private readonly _seenIds: Set<number> = new Set();
+
     private readonly _sharedShadowMesh: Mesh;
     private readonly _sharedChevronMesh: Mesh;
     private readonly _sharedCrownMesh: Mesh;
@@ -60,27 +82,27 @@ export class FruitCharacterView {
     private readonly _sharedVertexColorMat: Material;
     private readonly _sharedDefaultLitMat: Material;
 
-    // Matches the visual presence of reference models while preventing wide fruits (e.g. Watermelon) from oversizing
-    private static readonly TARGET_HEIGHT = 2.05;
-    private static readonly MAX_FOOTPRINT = 2.15;
+    // Compact, nimble in-arena character proportions (~23% smaller than original 2.05/2.15)
+    private static readonly TARGET_HEIGHT = 1.58;
+    private static readonly MAX_FOOTPRINT = 1.65;
     private static readonly FALLBACK_FIT: ModelFitMetrics = {
-        scale: 1.08,
+        scale: 0.83,
         offsetX: 0,
-        offsetY: 0.952 * 1.08,
+        offsetY: 0.952 * 0.83,
         offsetZ: 0,
-        crownBaseY: 2.38,
+        crownBaseY: 1.88,
     };
 
     constructor(parent: Node) {
         this.root = new Node('FruitCharactersRoot');
         parent.addChild(this.root);
 
-        this._sharedShadowMesh = this._createDiskMesh(0.95, 20, 0.025);
+        this._sharedShadowMesh = this._createDiskMesh(0.74, 16, 0.025);
         this._sharedChevronMesh = this._createChevronMesh(0.04);
         this._sharedCrownMesh = utils.MeshUtils.createMesh(
-            primitives.cone(0.36, 0.48, { radialSegments: 5 })
+            primitives.cone(0.28, 0.38, { radialSegments: 5 })
         );
-        this._sharedFallbackMesh = utils.MeshUtils.createMesh(primitives.sphere(0.95, { segments: 18 }));
+        this._sharedFallbackMesh = utils.MeshUtils.createMesh(primitives.sphere(0.74, { segments: 14 }));
 
         this._sharedShadowMat = new Material();
         this._sharedShadowMat.initialize({ effectName: 'builtin-unlit', technique: 1 });
@@ -127,8 +149,8 @@ export class FruitCharacterView {
     }
 
     public setPrefabMap(prefabs: ReadonlyMap<string, Prefab>): void {
+        this._destroyCompiledModels();
         this._prefabs.clear();
-        this._fitCache.clear();
         prefabs.forEach((prefab, id) => {
             if (prefab) {
                 this._prefabs.set(id, prefab);
@@ -151,8 +173,16 @@ export class FruitCharacterView {
         this._slots.clear();
     }
 
-    public sync(contestants: readonly ContestantState[], leaderId: number | null, dt: number): void {
-        const seen = new Set<number>();
+    public sync(
+        contestants: readonly ContestantState[],
+        leaderId: number | null,
+        dt: number,
+        camTargetX?: number,
+        camTargetZ?: number
+    ): void {
+        const useCull = camTargetX !== undefined && camTargetZ !== undefined;
+        const seen = this._seenIds;
+        seen.clear();
 
         for (let i = 0; i < contestants.length; i++) {
             const c = contestants[i];
@@ -171,11 +201,21 @@ export class FruitCharacterView {
             }
 
             if (!c.alive) {
-                slot.root.active = false;
+                if (slot.root.active) slot.root.active = false;
                 continue;
             }
 
-            slot.root.active = true;
+            // Offscreen frustum-bounds culling for distant AI bots (saves draw calls & matrix traversal)
+            if (useCull && c.isBot) {
+                const dx = c.x - camTargetX!;
+                const dz = c.z - camTargetZ!;
+                if (Math.abs(dx) > CULL_HALF_X || dz < CULL_NORTH_Z || dz > CULL_SOUTH_Z) {
+                    if (slot.root.active) slot.root.active = false;
+                    continue;
+                }
+            }
+
+            if (!slot.root.active) slot.root.active = true;
             slot.root.setPosition(c.x, 0, c.z);
 
             // Model face points along local +Z -> yawY = atan2(cos(angle), sin(angle))
@@ -183,11 +223,11 @@ export class FruitCharacterView {
             const yawDeg = (yawRad * 180) / Math.PI;
             slot.root.setRotationFromEuler(0, yawDeg, 0);
 
-            // Procedural cute hop + squash-and-stretch + forward lean + curve banking (zero skeleton needed!)
+            // Procedural cute hop + squash-and-stretch + forward lean (+12°) + curve banking (±18°)
             slot.hopPhase += dt * 11.5;
             const bounce = Math.abs(Math.sin(slot.hopPhase));
-            const hopY = bounce * 0.22;
-            const squashY = 0.92 + bounce * 0.16;
+            const hopY = bounce * 0.17;
+            const squashY = 0.92 + bounce * 0.15;
             const squashXZ = 1.0 / Math.sqrt(squashY);
 
             const targetBank = Math.max(-18, Math.min(18, -c.angularVelocity * 3.4));
@@ -195,7 +235,6 @@ export class FruitCharacterView {
 
             slot.animPivot.setPosition(0, hopY, 0);
             slot.animPivot.setScale(squashXZ, squashY, squashXZ);
-            // Pitch +12° forward lean (+X tilts +Y toward +Z) + curve banking around local Z
             slot.animPivot.setRotationFromEuler(12, 0, slot.currentBank);
 
             // Contact shadow subtly shrinks slightly at peak of hop
@@ -204,7 +243,9 @@ export class FruitCharacterView {
 
             // Crown for current #1 leader
             const isLeader = leaderId === c.id;
-            slot.crownNode.active = isLeader;
+            if (slot.crownNode.active !== isLeader) {
+                slot.crownNode.active = isLeader;
+            }
             if (isLeader) {
                 slot.crownNode.setPosition(0, slot.crownBaseY + hopY * 1.15, 0);
                 slot.crownNode.setRotationFromEuler(0, (slot.hopPhase * 32) % 360, 0);
@@ -212,7 +253,7 @@ export class FruitCharacterView {
         }
 
         this._slots.forEach((slot, id) => {
-            if (!seen.has(id)) {
+            if (!seen.has(id) && slot.root.active) {
                 slot.root.active = false;
             }
         });
@@ -224,30 +265,82 @@ export class FruitCharacterView {
     }
 
     /**
-     * Instantiates an auto-fitted, material-repaired 3D node for any FruitTheme (reused by both
-     * gameplay contestants and the Start Menu 3D fruit preview showcase).
+     * Instantiates an auto-fitted, material-repaired, runtime-batched 3D node for any FruitTheme.
+     * Pass sizeMultiplier > 1 (e.g. 1.28) for the Start Menu showcase medallion.
      */
-    public createFittedFruitNode(theme: FruitTheme): {
+    public createFittedFruitNode(
+        theme: FruitTheme,
+        sizeMultiplier: number = 1.0
+    ): {
         node: Node;
         crownBaseY: number;
         ownedMaterials: Material[];
     } {
-        const prefab = this._prefabs.get(theme.modelType) ?? this._prefabs.get(theme.id);
+        const modelKey = this._prefabs.has(theme.modelType) ? theme.modelType : theme.id;
+        const prefab = this._prefabs.get(modelKey);
         const ownedMaterials: Material[] = [];
 
         if (prefab) {
+            const compiled = this._getOrCompileModel(modelKey, prefab);
+            if (compiled && compiled.parts.length > 0) {
+                const fit = compiled.fit;
+                const s = fit.scale * sizeMultiplier;
+                const fitWrapper = new Node(`ModelFit_${theme.id}`);
+                fitWrapper.setScale(s, s, s);
+                fitWrapper.setPosition(
+                    fit.offsetX * sizeMultiplier,
+                    fit.offsetY * sizeMultiplier,
+                    fit.offsetZ * sizeMultiplier
+                );
+
+                for (let i = 0; i < compiled.parts.length; i++) {
+                    const part = compiled.parts[i];
+                    const partNode = new Node(`Part_${i}`);
+                    if (part.localMat) {
+                        const pos = new Vec3();
+                        const rot = new Quat();
+                        const scale = new Vec3();
+                        part.localMat.getTranslation(pos);
+                        part.localMat.getRotation(rot);
+                        part.localMat.getScale(scale);
+                        partNode.setPosition(pos);
+                        partNode.setRotation(rot);
+                        partNode.setScale(scale);
+                    }
+                    const mr = partNode.addComponent(MeshRenderer);
+                    mr.mesh = part.mesh;
+                    for (let m = 0; m < part.materials.length; m++) {
+                        mr.setSharedMaterial(part.materials[m], m);
+                    }
+                    fitWrapper.addChild(partNode);
+                }
+
+                return {
+                    node: fitWrapper,
+                    crownBaseY: fit.crownBaseY * sizeMultiplier,
+                    ownedMaterials,
+                };
+            }
+
+            // Safe fallback to direct prefab instantiation if compilation yielded no parts
             const fitWrapper = new Node(`ModelFit_${theme.id}`);
             const instance = instantiate(prefab);
             this._repairMissingMaterials(instance);
-            const fit = this._getOrComputeModelFit(theme.modelType, instance);
-            fitWrapper.setScale(fit.scale, fit.scale, fit.scale);
-            fitWrapper.setPosition(fit.offsetX, fit.offsetY, fit.offsetZ);
+            const fit = this._computeModelFit(instance);
+            const s = fit.scale * sizeMultiplier;
+            fitWrapper.setScale(s, s, s);
+            fitWrapper.setPosition(
+                fit.offsetX * sizeMultiplier,
+                fit.offsetY * sizeMultiplier,
+                fit.offsetZ * sizeMultiplier
+            );
             fitWrapper.addChild(instance);
-            return { node: fitWrapper, crownBaseY: fit.crownBaseY, ownedMaterials };
+            return { node: fitWrapper, crownBaseY: fit.crownBaseY * sizeMultiplier, ownedMaterials };
         }
 
         const fallbackNode = new Node(`FallbackFruit_${theme.id}`);
-        fallbackNode.setPosition(0, 0.95, 0);
+        fallbackNode.setPosition(0, 0.74 * sizeMultiplier, 0);
+        fallbackNode.setScale(sizeMultiplier, sizeMultiplier, sizeMultiplier);
         const mr = fallbackNode.addComponent(MeshRenderer);
         mr.mesh = this._sharedFallbackMesh;
         const mat = new Material();
@@ -262,7 +355,223 @@ export class FruitCharacterView {
         }
         ownedMaterials.push(mat);
         mr.setMaterial(mat, 0);
-        return { node: fallbackNode, crownBaseY: 2.25, ownedMaterials };
+        return { node: fallbackNode, crownBaseY: 1.85 * sizeMultiplier, ownedMaterials };
+    }
+
+    /**
+     * Compiles a GLB prefab once into a compact set of merged meshes grouped by shared Material.
+     * Collapses multi-node GLBs (e.g. Grape: 21 meshes -> 2, Blueberry: 17 -> 2, Peach/Watermelon: 13 -> 2)
+     * with automatic safety fallback for any incompatible vertex layouts.
+     */
+    private _getOrCompileModel(modelKey: string, prefab: Prefab): CompiledFruitModel | null {
+        const cached = this._compiledModels.get(modelKey);
+        if (cached) return cached;
+
+        const instance = instantiate(prefab);
+        try {
+            this._repairMissingMaterials(instance);
+            const fit = this._computeModelFit(instance);
+            const renderers = instance.getComponentsInChildren(MeshRenderer);
+
+            interface MeshBucketItem {
+                mesh: Mesh;
+                localMat: Mat4;
+                verts: number;
+            }
+
+            const buckets = new Map<Material, MeshBucketItem[]>();
+            const unmergedParts: CompiledMeshPart[] = [];
+            const ownedMeshes: Mesh[] = [];
+
+            for (let i = 0; i < renderers.length; i++) {
+                const mr = renderers[i];
+                const mesh = mr.mesh;
+                if (!mesh) continue;
+
+                const localMat = this._computeLocalMatrix(mr.node, instance);
+                const subCount = Math.max(1, mesh.struct?.primitives?.length ?? mr.sharedMaterials.length);
+                const mats: Material[] = [];
+                for (let s = 0; s < subCount; s++) {
+                    const mat = mr.getSharedMaterial(s) ?? this._sharedDefaultLitMat;
+                    mats.push(mat);
+                }
+
+                // Multi-submesh primitives stay intact; single-submesh primitives group by material for merging
+                if (subCount === 1) {
+                    const mat = mats[0];
+                    const verts = mesh.struct?.vertexBundles?.[0]?.view?.count ?? 0;
+                    let list = buckets.get(mat);
+                    if (!list) {
+                        list = [];
+                        buckets.set(mat, list);
+                    }
+                    list.push({ mesh, localMat, verts });
+                } else {
+                    unmergedParts.push({
+                        mesh,
+                        materials: mats,
+                        localMat: this._isIdentityMat(localMat) ? null : localMat,
+                    });
+                }
+            }
+
+            const parts: CompiledMeshPart[] = [];
+
+            buckets.forEach((items, mat) => {
+                if (items.length === 1) {
+                    const only = items[0];
+                    parts.push({
+                        mesh: only.mesh,
+                        materials: [mat],
+                        localMat: this._isIdentityMat(only.localMat) ? null : only.localMat,
+                    });
+                    return;
+                }
+
+                // Filter items that retain CPU vertex/index data for safe runtime merging
+                const mergeable: MeshBucketItem[] = [];
+                for (let i = 0; i < items.length; i++) {
+                    const item = items[i];
+                    const data = item.mesh.data;
+                    if (item.mesh.allowDataAccess !== false && data && data.byteLength > 0) {
+                        mergeable.push(item);
+                    } else {
+                        parts.push({
+                            mesh: item.mesh,
+                            materials: [mat],
+                            localMat: this._isIdentityMat(item.localMat) ? null : item.localMat,
+                        });
+                    }
+                }
+
+                if (mergeable.length <= 1) {
+                    if (mergeable.length === 1) {
+                        const only = mergeable[0];
+                        parts.push({
+                            mesh: only.mesh,
+                            materials: [mat],
+                            localMat: this._isIdentityMat(only.localMat) ? null : only.localMat,
+                        });
+                    }
+                    return;
+                }
+
+                // Group compatible meshes sharing the exact same Material into merged draw calls
+                const consumed = new Uint8Array(mergeable.length);
+                for (let i = 0; i < mergeable.length; i++) {
+                    if (consumed[i]) continue;
+                    consumed[i] = 1;
+                    const base = mergeable[i];
+
+                    // Find compatible peers before allocating a merged Mesh (avoids unnecessary 1-item clones)
+                    const groupIndices: number[] = [i];
+                    let totalVerts = base.verts;
+                    for (let j = i + 1; j < mergeable.length; j++) {
+                        if (consumed[j]) continue;
+                        const peer = mergeable[j];
+                        if (totalVerts + peer.verts > MAX_MERGED_VERTS) continue;
+                        try {
+                            if (base.mesh.validateMergingMesh(peer.mesh)) {
+                                consumed[j] = 1;
+                                groupIndices.push(j);
+                                totalVerts += peer.verts;
+                            }
+                        } catch {
+                            // Incompatible peer remains unmerged
+                        }
+                    }
+
+                    if (groupIndices.length === 1) {
+                        parts.push({
+                            mesh: base.mesh,
+                            materials: [mat],
+                            localMat: this._isIdentityMat(base.localMat) ? null : base.localMat,
+                        });
+                        continue;
+                    }
+
+                    let merged: Mesh | null = null;
+                    let mergedCount = 0;
+                    const failedIndices: number[] = [];
+                    try {
+                        merged = new Mesh();
+                        for (let k = 0; k < groupIndices.length; k++) {
+                            const item = mergeable[groupIndices[k]];
+                            if (merged.merge(item.mesh, item.localMat, true)) {
+                                mergedCount++;
+                            } else {
+                                failedIndices.push(groupIndices[k]);
+                            }
+                        }
+                    } catch {
+                        if (merged) {
+                            merged.destroy();
+                            merged = null;
+                        }
+                        mergedCount = 0;
+                    }
+
+                    if (merged && mergedCount > 0) {
+                        if (merged.renderingSubMeshes.length === 0) {
+                            merged.initialize();
+                        }
+                        ownedMeshes.push(merged);
+                        parts.push({ mesh: merged, materials: [mat], localMat: null });
+                        for (let k = 0; k < failedIndices.length; k++) {
+                            const item = mergeable[failedIndices[k]];
+                            parts.push({
+                                mesh: item.mesh,
+                                materials: [mat],
+                                localMat: this._isIdentityMat(item.localMat) ? null : item.localMat,
+                            });
+                        }
+                    } else {
+                        if (merged) merged.destroy();
+                        for (let k = 0; k < groupIndices.length; k++) {
+                            const item = mergeable[groupIndices[k]];
+                            parts.push({
+                                mesh: item.mesh,
+                                materials: [mat],
+                                localMat: this._isIdentityMat(item.localMat) ? null : item.localMat,
+                            });
+                        }
+                    }
+                }
+            });
+
+            for (let i = 0; i < unmergedParts.length; i++) {
+                parts.push(unmergedParts[i]);
+            }
+
+            const compiled: CompiledFruitModel = { fit, parts, ownedMeshes };
+            this._compiledModels.set(modelKey, compiled);
+            return compiled;
+        } catch {
+            return null;
+        } finally {
+            if (instance.isValid) {
+                instance.destroy();
+            }
+        }
+    }
+
+    private _getOrCreateChevronMaterial(theme: FruitTheme): Material {
+        let mat = this._chevronMats.get(theme.id);
+        if (!mat) {
+            mat = new Material();
+            mat.initialize({ effectName: 'builtin-unlit', technique: 1 });
+            mat.setProperty(
+                'mainColor',
+                new Color(
+                    Math.min(255, theme.territoryColor.r + 35),
+                    Math.min(255, theme.territoryColor.g + 35),
+                    Math.min(255, theme.territoryColor.b + 35),
+                    220
+                )
+            );
+            this._chevronMats.set(theme.id, mat);
+        }
+        return mat;
     }
 
     private _createSlot(c: ContestantState): CharacterVisualSlot {
@@ -281,27 +590,15 @@ export class FruitCharacterView {
         // 2. Forward directional ground chevron (+Z front)
         const chevronNode = new Node('DirectionChevron');
         const chevronMr = chevronNode.addComponent(MeshRenderer);
-        const chevronMat = new Material();
-        chevronMat.initialize({ effectName: 'builtin-unlit', technique: 1 });
-        chevronMat.setProperty(
-            'mainColor',
-            new Color(
-                Math.min(255, c.theme.territoryColor.r + 35),
-                Math.min(255, c.theme.territoryColor.g + 35),
-                Math.min(255, c.theme.territoryColor.b + 35),
-                220
-            )
-        );
-        materials.push(chevronMat);
         chevronMr.mesh = this._sharedChevronMesh;
-        chevronMr.setMaterial(chevronMat, 0);
+        chevronMr.setSharedMaterial(this._getOrCreateChevronMaterial(c.theme), 0);
         root.addChild(chevronNode);
 
-        // 3. Animation pivot holding the auto-fitted GLB fruit model
+        // 3. Animation pivot holding the auto-fitted, batched GLB fruit model
         const animPivot = new Node('AnimPivot');
         root.addChild(animPivot);
 
-        const fitted = this.createFittedFruitNode(c.theme);
+        const fitted = this.createFittedFruitNode(c.theme, 1.0);
         const modelNode = fitted.node;
         const crownBaseY = fitted.crownBaseY;
         for (let i = 0; i < fitted.ownedMaterials.length; i++) {
@@ -334,10 +631,6 @@ export class FruitCharacterView {
         };
     }
 
-    /**
-     * Repairs GLB sub-meshes whose glTF primitive omitted a material slot (which Cocos otherwise renders
-     * as magenta missing-material), automatically enabling USE_VERTEX_COLOR when the mesh carries a_color.
-     */
     private _repairMissingMaterials(instanceRoot: Node): void {
         const renderers = instanceRoot.getComponentsInChildren(MeshRenderer);
         for (let i = 0; i < renderers.length; i++) {
@@ -360,14 +653,44 @@ export class FruitCharacterView {
         }
     }
 
-    /**
-     * Computes and caches combined local-space bounding-box fit metrics across all child MeshRenderers,
-     * keeping authored GLB root transforms intact while grounding every model cleanly at y = 0.
-     */
-    private _getOrComputeModelFit(modelId: string, instanceRoot: Node): ModelFitMetrics {
-        const cached = this._fitCache.get(modelId);
-        if (cached) return cached;
+    private _computeLocalMatrix(node: Node, instanceRoot: Node): Mat4 {
+        const accum = new Mat4();
+        const local = new Mat4();
+        const product = new Mat4();
+        Mat4.identity(accum);
+        let cur: Node | null = node;
+        while (cur) {
+            Mat4.fromRTS(local, cur.rotation, cur.position, cur.scale);
+            Mat4.multiply(product, local, accum);
+            accum.set(product);
+            if (cur === instanceRoot) break;
+            cur = cur.parent;
+        }
+        return accum;
+    }
 
+    private _isIdentityMat(m: Mat4): boolean {
+        return (
+            Math.abs(m.m00 - 1) < 1e-5 &&
+            Math.abs(m.m05 - 1) < 1e-5 &&
+            Math.abs(m.m10 - 1) < 1e-5 &&
+            Math.abs(m.m15 - 1) < 1e-5 &&
+            Math.abs(m.m01) < 1e-5 &&
+            Math.abs(m.m02) < 1e-5 &&
+            Math.abs(m.m03) < 1e-5 &&
+            Math.abs(m.m04) < 1e-5 &&
+            Math.abs(m.m06) < 1e-5 &&
+            Math.abs(m.m07) < 1e-5 &&
+            Math.abs(m.m08) < 1e-5 &&
+            Math.abs(m.m09) < 1e-5 &&
+            Math.abs(m.m11) < 1e-5 &&
+            Math.abs(m.m12) < 1e-5 &&
+            Math.abs(m.m13) < 1e-5 &&
+            Math.abs(m.m14) < 1e-5
+        );
+    }
+
+    private _computeModelFit(instanceRoot: Node): ModelFitMetrics {
         const renderers = instanceRoot.getComponentsInChildren(MeshRenderer);
         let minX = Number.POSITIVE_INFINITY;
         let minY = Number.POSITIVE_INFINITY;
@@ -377,9 +700,6 @@ export class FruitCharacterView {
         let maxZ = Number.NEGATIVE_INFINITY;
         let foundBounds = false;
 
-        const accum = new Mat4();
-        const local = new Mat4();
-        const product = new Mat4();
         const corner = new Vec3();
         const transformed = new Vec3();
 
@@ -390,16 +710,7 @@ export class FruitCharacterView {
             const mMax = mesh?.struct?.maxPosition;
             if (!mMin || !mMax) continue;
 
-            Mat4.identity(accum);
-            let cur: Node | null = mr.node;
-            while (cur) {
-                Mat4.fromRTS(local, cur.rotation, cur.position, cur.scale);
-                Mat4.multiply(product, local, accum);
-                accum.set(product);
-                if (cur === instanceRoot) break;
-                cur = cur.parent;
-            }
-
+            const accum = this._computeLocalMatrix(mr.node, instanceRoot);
             const xs = [mMin.x, mMax.x];
             const ys = [mMin.y, mMax.y];
             const zs = [mMin.z, mMax.z];
@@ -420,32 +731,30 @@ export class FruitCharacterView {
             foundBounds = true;
         }
 
-        let metrics: ModelFitMetrics = FruitCharacterView.FALLBACK_FIT;
-        if (foundBounds) {
-            const sizeX = Math.max(0.001, maxX - minX);
-            const sizeY = Math.max(0.001, maxY - minY);
-            const sizeZ = Math.max(0.001, maxZ - minZ);
-            const horiz = Math.max(sizeX, sizeZ);
-
-            const scale = Math.min(
-                FruitCharacterView.TARGET_HEIGHT / sizeY,
-                FruitCharacterView.MAX_FOOTPRINT / horiz
-            );
-            const centerX = (minX + maxX) * 0.5;
-            const centerZ = (minZ + maxZ) * 0.5;
-            const finalHeight = sizeY * scale;
-
-            metrics = {
-                scale,
-                offsetX: -centerX * scale,
-                offsetY: -minY * scale,
-                offsetZ: -centerZ * scale,
-                crownBaseY: finalHeight + 0.34,
-            };
+        if (!foundBounds) {
+            return FruitCharacterView.FALLBACK_FIT;
         }
 
-        this._fitCache.set(modelId, metrics);
-        return metrics;
+        const sizeX = Math.max(0.001, maxX - minX);
+        const sizeY = Math.max(0.001, maxY - minY);
+        const sizeZ = Math.max(0.001, maxZ - minZ);
+        const horiz = Math.max(sizeX, sizeZ);
+
+        const scale = Math.min(
+            FruitCharacterView.TARGET_HEIGHT / sizeY,
+            FruitCharacterView.MAX_FOOTPRINT / horiz
+        );
+        const centerX = (minX + maxX) * 0.5;
+        const centerZ = (minZ + maxZ) * 0.5;
+        const finalHeight = sizeY * scale;
+
+        return {
+            scale,
+            offsetX: -centerX * scale,
+            offsetY: -minY * scale,
+            offsetZ: -centerZ * scale,
+            crownBaseY: finalHeight + 0.28,
+        };
     }
 
     private _createDiskMesh(radius: number, segments: number, y: number): Mesh {
@@ -478,18 +787,15 @@ export class FruitCharacterView {
      */
     private _createChevronMesh(y: number): Mesh {
         const positions = [
-            // Front arrowhead pointing along +Z ahead of the larger fruit
-            0, y, 1.62,
-            -0.54, y, 0.96,
-            0.54, y, 0.96,
-            0, y, 1.16,
+            0, y, 1.28,
+            -0.42, y, 0.76,
+            0.42, y, 0.76,
+            0, y, 0.92,
         ];
         const normals = [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0];
         const uvs = [0.5, 1, 0, 0, 1, 0, 0.5, 0.3];
-        // Two triangles forming a clean V-chevron facing +Z
+        // Single-sided +Y upward CCW winding for clean V-chevron facing +Z
         const indices = [
-            0, 1, 3,
-            0, 3, 2,
             0, 3, 1,
             0, 2, 3,
         ];
@@ -502,8 +808,20 @@ export class FruitCharacterView {
         });
     }
 
+    private _destroyCompiledModels(): void {
+        this._compiledModels.forEach((compiled) => {
+            for (const m of compiled.ownedMeshes) {
+                m.destroy();
+            }
+        });
+        this._compiledModels.clear();
+    }
+
     public destroy(): void {
         this.reset();
+        this._destroyCompiledModels();
+        this._chevronMats.forEach((mat) => mat.destroy());
+        this._chevronMats.clear();
         this._sharedShadowMesh.destroy();
         this._sharedChevronMesh.destroy();
         this._sharedCrownMesh.destroy();

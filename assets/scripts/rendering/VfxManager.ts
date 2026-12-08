@@ -27,11 +27,21 @@ interface RingItem {
     maxScale: number;
 }
 
+const VFX_CULL_HALF_X = 26;
+const VFX_CULL_NORTH_Z = -24;
+const VFX_CULL_SOUTH_Z = 15;
+const WHITE_RGB: RGB = { r: 255, g: 255, b: 255 };
+const CLOUD_RGB: RGB = { r: 255, g: 252, b: 248 };
+
 /**
  * Lightweight pooled 3D VFX matching the Fruit.io Moodboard minimalist effects:
  * - Spawn glow ring
  * - Capture juice droplet splash
  * - Elimination puff cloud + fruit burst
+ * Optimizations:
+ * - Offscreen camera-bounds culling skips VFX for distant bot events
+ * - Opaque unlit droplet spheres (zero alpha-sort overhead) with compact geometry
+ * - Round-robin slot cursor + reused scratch Color (zero GC allocations)
  */
 export class VfxManager {
     public readonly root: Node;
@@ -39,21 +49,28 @@ export class VfxManager {
     private readonly _ringMesh: Mesh;
     private readonly _particles: ParticleItem[] = [];
     private readonly _rings: RingItem[] = [];
+    private readonly _tmpColor: Color = new Color(255, 255, 255, 255);
+
+    private _particleCursor: number = 0;
+    private _ringCursor: number = 0;
+    private _camX: number = 0;
+    private _camZ: number = 0;
+    private _hasCamFocus: boolean = false;
 
     constructor(parent: Node) {
         this.root = new Node('VfxPoolRoot');
         parent.addChild(this.root);
 
-        this._sphereMesh = utils.MeshUtils.createMesh(primitives.sphere(0.28, { segments: 10 }));
-        this._ringMesh = this._createRingMesh(0.72, 1.0, 24);
+        this._sphereMesh = utils.MeshUtils.createMesh(primitives.sphere(0.24, { segments: 7 }));
+        this._ringMesh = this._createRingMesh(0.72, 1.0, 20);
 
-        // Pre-allocate 42 pooled droplet/puff spheres
-        for (let i = 0; i < 42; i++) {
+        // Pre-allocate 36 pooled opaque droplet/puff spheres
+        for (let i = 0; i < 36; i++) {
             const node = new Node(`VfxSphere_${i}`);
             const mr = node.addComponent(MeshRenderer);
             mr.mesh = this._sphereMesh;
             const mat = new Material();
-            mat.initialize({ effectName: 'builtin-unlit', technique: 1 });
+            mat.initialize({ effectName: 'builtin-unlit' });
             mat.setProperty('mainColor', new Color(255, 255, 255, 255));
             mr.setMaterial(mat, 0);
             node.active = false;
@@ -100,56 +117,102 @@ export class VfxManager {
         }
     }
 
-    public spawnGlowRing(x: number, z: number, color: RGB, maxScale: number = 3.6): void {
-        const ring = this._rings.find((r) => !r.active) || this._rings[0];
+    public setCameraFocus(x: number, z: number): void {
+        this._camX = x;
+        this._camZ = z;
+        this._hasCamFocus = true;
+    }
+
+    private _isVisible(x: number, z: number): boolean {
+        if (!this._hasCamFocus) return true;
+        const dx = x - this._camX;
+        const dz = z - this._camZ;
+        return Math.abs(dx) <= VFX_CULL_HALF_X && dz >= VFX_CULL_NORTH_Z && dz <= VFX_CULL_SOUTH_Z;
+    }
+
+    private _acquireRing(): RingItem {
+        const rings = this._rings;
+        const len = rings.length;
+        for (let i = 0; i < len; i++) {
+            const idx = (this._ringCursor + i) % len;
+            if (!rings[idx].active) {
+                this._ringCursor = (idx + 1) % len;
+                return rings[idx];
+            }
+        }
+        const picked = rings[this._ringCursor];
+        this._ringCursor = (this._ringCursor + 1) % len;
+        return picked;
+    }
+
+    private _acquireParticle(): ParticleItem {
+        const particles = this._particles;
+        const len = particles.length;
+        for (let i = 0; i < len; i++) {
+            const idx = (this._particleCursor + i) % len;
+            if (!particles[idx].active) {
+                this._particleCursor = (idx + 1) % len;
+                return particles[idx];
+            }
+        }
+        const picked = particles[this._particleCursor];
+        this._particleCursor = (this._particleCursor + 1) % len;
+        return picked;
+    }
+
+    public spawnGlowRing(x: number, z: number, color: RGB, maxScale: number = 3.2): void {
+        if (!this._isVisible(x, z)) return;
+        const ring = this._acquireRing();
         ring.active = true;
         ring.life = 0.52;
         ring.maxLife = 0.52;
         ring.maxScale = maxScale;
         ring.node.active = true;
         ring.node.setPosition(x, 0.12, z);
-        ring.node.setScale(0.6, 1, 0.6);
-        ring.mat.setProperty('mainColor', new Color(color.r, color.g, color.b, 225));
+        ring.node.setScale(0.55, 1, 0.55);
+        this._tmpColor.set(color.r, color.g, color.b, 225);
+        ring.mat.setProperty('mainColor', this._tmpColor);
     }
 
     public spawnCaptureSplash(x: number, z: number, color: RGB, intensity: number = 1.0): void {
-        this.spawnGlowRing(x, z, color, 2.8 + Math.min(2.5, intensity * 1.4));
-        const count = Math.min(12, Math.max(6, Math.round(6 + intensity * 3)));
+        if (!this._isVisible(x, z)) return;
+        this.spawnGlowRing(x, z, color, 2.5 + Math.min(2.2, intensity * 1.3));
+        const count = Math.min(10, Math.max(5, Math.round(5 + intensity * 2.5)));
         for (let i = 0; i < count; i++) {
             const ang = (i / count) * Math.PI * 2 + Math.random() * 0.4;
-            const spd = 2.2 + Math.random() * 3.8;
+            const spd = 2.0 + Math.random() * 3.5;
             this._spawnParticle(
                 x,
-                0.35,
+                0.3,
                 z,
                 Math.cos(ang) * spd,
-                4.2 + Math.random() * 3.2,
+                4.0 + Math.random() * 3.0,
                 Math.sin(ang) * spd,
-                i % 3 === 0 ? { r: 255, g: 255, b: 255 } : color,
-                0.75 + Math.random() * 0.55,
-                0.48 + Math.random() * 0.2,
+                i % 3 === 0 ? WHITE_RGB : color,
+                0.7 + Math.random() * 0.48,
+                0.45 + Math.random() * 0.2,
                 16
             );
         }
     }
 
     public spawnEliminationBurst(x: number, z: number, color: RGB): void {
-        this.spawnGlowRing(x, z, { r: 255, g: 255, b: 255 }, 4.2);
-        // Cute cartoon white puff cloud + fruit juice droplets (Moodboard: "Bị loại")
-        for (let i = 0; i < 16; i++) {
-            const ang = (i / 16) * Math.PI * 2 + Math.random() * 0.35;
-            const isCloud = i < 6;
-            const spd = isCloud ? 1.5 + Math.random() * 2.0 : 3.2 + Math.random() * 4.6;
+        if (!this._isVisible(x, z)) return;
+        this.spawnGlowRing(x, z, WHITE_RGB, 3.8);
+        for (let i = 0; i < 14; i++) {
+            const ang = (i / 14) * Math.PI * 2 + Math.random() * 0.35;
+            const isCloud = i < 5;
+            const spd = isCloud ? 1.4 + Math.random() * 1.8 : 3.0 + Math.random() * 4.2;
             this._spawnParticle(
                 x,
-                0.6,
+                0.5,
                 z,
                 Math.cos(ang) * spd,
-                isCloud ? 2.4 + Math.random() * 1.5 : 4.8 + Math.random() * 3.8,
+                isCloud ? 2.2 + Math.random() * 1.4 : 4.5 + Math.random() * 3.4,
                 Math.sin(ang) * spd,
-                isCloud ? { r: 255, g: 252, b: 248 } : color,
-                isCloud ? 1.45 : 0.9,
-                isCloud ? 0.58 : 0.65,
+                isCloud ? CLOUD_RGB : color,
+                isCloud ? 1.3 : 0.82,
+                isCloud ? 0.54 : 0.6,
                 isCloud ? 4.5 : 17
             );
         }
@@ -188,17 +251,19 @@ export class VfxManager {
                 continue;
             }
             const progress = 1 - r.life / r.maxLife;
-            const scale = 0.6 + progress * r.maxScale;
+            const scale = 0.55 + progress * r.maxScale;
             r.node.setScale(scale, 1, scale);
         }
     }
 
     public clear(): void {
-        for (const p of this._particles) {
+        for (let i = 0; i < this._particles.length; i++) {
+            const p = this._particles[i];
             p.active = false;
             p.node.active = false;
         }
-        for (const r of this._rings) {
+        for (let i = 0; i < this._rings.length; i++) {
+            const r = this._rings[i];
             r.active = false;
             r.node.active = false;
         }
@@ -216,7 +281,7 @@ export class VfxManager {
         life: number,
         gravity: number
     ): void {
-        const p = this._particles.find((item) => !item.active) || this._particles[0];
+        const p = this._acquireParticle();
         p.active = true;
         p.x = x;
         p.y = y;
@@ -231,7 +296,8 @@ export class VfxManager {
         p.node.active = true;
         p.node.setPosition(x, y, z);
         p.node.setScale(scale, scale, scale);
-        p.mat.setProperty('mainColor', new Color(col.r, col.g, col.b, 240));
+        this._tmpColor.set(col.r, col.g, col.b, 255);
+        p.mat.setProperty('mainColor', this._tmpColor);
     }
 
     private _createRingMesh(innerR: number, outerR: number, segments: number): Mesh {

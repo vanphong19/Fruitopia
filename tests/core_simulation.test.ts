@@ -137,33 +137,59 @@ test('5. Trail-cutting eliminates opponent, clears territory, credits kill, and 
     assert.ok(!lb.some((e) => e.id === bot.id), 'Dead bot must NOT appear in leaderboard');
 });
 
-test('6. Self-trail grace window avoids false U-turn suicide, while real self-cross triggers GAME_OVER', () => {
+test('6. Crossing own trail is safe by default (LETHAL_SELF_TRAIL=false) and still captures cleanly on return', () => {
+    assert.equal(GameConfig.LETHAL_SELF_TRAIL, false, 'Default GameConfig must have LETHAL_SELF_TRAIL=false');
     const sim = new GameSimulation({ ...GameConfig, BOT_COUNT: 0 }, new SeededRandom(7));
     sim.startMatch('orange', 'Tester');
     const p = sim.player!;
+    const beforeCells = p.territoryCells;
 
-    // Drive straight North out of base, then execute tight 180° U-turn East -> South -> West
+    // Drive straight North out of base, then loop East -> South -> West directly across own older trail
     p.angle = -Math.PI / 2;
     p.targetAngle = -Math.PI / 2;
-    for (let i = 0; i < 65; i++) sim.step(1 / 60); // well outside base
+    for (let i = 0; i < 65; i++) sim.step(1 / 60);
     assert.equal(p.outside, true);
     assert.equal(p.alive, true);
 
-    // Tight U-turn to East then South (should NOT trigger false self-collision!)
     sim.setPlayerTargetAngle(0);
     for (let i = 0; i < 25; i++) sim.step(1 / 60);
-    assert.equal(p.alive, true, 'Turning 90 deg East must not false-kill on own trail');
 
     sim.setPlayerTargetAngle(Math.PI / 2);
     for (let i = 0; i < 25; i++) sim.step(1 / 60);
-    assert.equal(p.alive, true, 'Tight U-turn South must not false-kill on own trail');
 
-    // Now deliberately steer West directly across our older Northbound trail -> MUST die!
+    // Deliberately drive West straight through our older Northbound trail -> MUST survive!
     sim.setPlayerTargetAngle(Math.PI);
-    for (let i = 0; i < 90 && p.alive; i++) sim.step(1 / 60);
+    for (let i = 0; i < 90; i++) sim.step(1 / 60);
 
-    assert.equal(p.alive, false, 'Deliberately crossing own older trail must eliminate player');
-    assert.equal(sim.phase, 'GAME_OVER', 'Self-slice must transition match to GAME_OVER');
+    assert.equal(p.alive, true, 'Crossing own trail must NOT eliminate player when LETHAL_SELF_TRAIL=false');
+    assert.equal(sim.phase, 'PLAYING', 'Match must stay PLAYING after crossing own trail');
+
+    // Now steer back to base center (0, 0) and confirm capture succeeds cleanly
+    for (let i = 0; i < 180 && p.outside; i++) {
+        sim.setPlayerTargetAngle(Math.atan2(-p.z, -p.x));
+        sim.step(1 / 60);
+    }
+    assert.equal(p.alive, true, 'Player must survive return after self-crossed trail');
+    assert.equal(p.outside, false, 'Player should return inside territory');
+    assert.ok(p.territoryCells > beforeCells, 'Self-crossed loop must expand territory cleanly upon return');
+
+    // Optional lethal self-trail mode still behaves cleanly when explicitly enabled
+    const lethalSim = new GameSimulation({ ...GameConfig, BOT_COUNT: 0, LETHAL_SELF_TRAIL: true }, new SeededRandom(7));
+    lethalSim.startMatch('orange', 'Hardcore');
+    const lp = lethalSim.player!;
+    lp.angle = -Math.PI / 2;
+    lp.targetAngle = -Math.PI / 2;
+    for (let i = 0; i < 65; i++) lethalSim.step(1 / 60);
+    lethalSim.setPlayerTargetAngle(0);
+    for (let i = 0; i < 25; i++) lethalSim.step(1 / 60);
+    assert.equal(lp.alive, true, 'Grace window prevents false kill on 90 deg turn');
+    lethalSim.setPlayerTargetAngle(Math.PI / 2);
+    for (let i = 0; i < 25; i++) lethalSim.step(1 / 60);
+    assert.equal(lp.alive, true, 'Grace window prevents false kill on U-turn');
+    lethalSim.setPlayerTargetAngle(Math.PI);
+    for (let i = 0; i < 90 && lp.alive; i++) lethalSim.step(1 / 60);
+    assert.equal(lp.alive, false, 'With LETHAL_SELF_TRAIL=true, crossing own older trail eliminates player');
+    assert.equal(lethalSim.phase, 'GAME_OVER');
 });
 
 test('7. Non-lethal circular boundary slides smoothly; lethal boundary eliminates cleanly', () => {
@@ -313,6 +339,95 @@ test('12. Small model pools (1 or 2 models) work cleanly without crashes or unde
     for (let i = 0; i < 85 && !bot.alive; i++) sim.step(0.05);
     assert.equal(bot.alive, true);
     assert.equal(bot.theme.id, 'mango');
+});
+
+test('13. TerritoryGrid dirty rects and per-owner bounding boxes stay exact across captures and eliminations', () => {
+    const sim = new GameSimulation(GameConfig, new SeededRandom(314159));
+    sim.startMatch('apple', 'You');
+    const grid = sim.grid;
+    const prevOwner = new Uint8Array(grid.ownerGrid);
+    grid.clearDirty();
+
+    let checkedDirtyFrames = 0;
+    for (let tick = 0; tick < 900; tick++) {
+        sim.step(1 / 60);
+        if (grid.dirty) {
+            checkedDirtyFrames++;
+            if (!grid.fullDirty) {
+                const s = grid.size;
+                for (let gz = 0; gz < s; gz++) {
+                    const row = gz * s;
+                    for (let gx = 0; gx < s; gx++) {
+                        const idx = row + gx;
+                        if (grid.ownerGrid[idx] !== prevOwner[idx]) {
+                            let covered = false;
+                            for (let r = 0; r < grid.dirtyRectCount; r++) {
+                                const rect = grid.dirtyRects[r];
+                                if (gx >= rect.minX && gx <= rect.maxX && gz >= rect.minZ && gz <= rect.maxZ) {
+                                    covered = true;
+                                    break;
+                                }
+                            }
+                            assert.ok(
+                                covered,
+                                `Mutated cell (${gx},${gz}) at tick ${tick} was not covered by any dirty rect`
+                            );
+                        }
+                    }
+                }
+            }
+            prevOwner.set(grid.ownerGrid);
+            grid.clearDirty();
+        }
+    }
+    assert.ok(checkedDirtyFrames >= 5, `Expected multiple dirty-rect updates, got ${checkedDirtyFrames}`);
+
+    // Verify tracked owner counts match full brute-force count & no dead contestant leaves stray cells/trails
+    const actualCounts = new Int32Array(256);
+    for (let i = 0; i < grid.ownerGrid.length; i++) {
+        const o = grid.ownerGrid[i];
+        if (o > 0 && o !== CELL_OUTSIDE) actualCounts[o]++;
+    }
+    for (const c of sim.contestants) {
+        assert.equal(
+            grid.getOwnerCellCount(c.id),
+            actualCounts[c.id],
+            `Owner count mismatch for contestant ${c.id}`
+        );
+        if (!c.alive) {
+            assert.equal(actualCounts[c.id], 0, `Dead contestant ${c.id} must have 0 territory cells left`);
+            for (let i = 0; i < grid.trailGrid.length; i++) {
+                assert.ok(grid.trailGrid[i] !== c.id, `Dead contestant ${c.id} must have 0 trail cells left`);
+            }
+        }
+    }
+});
+
+test('14. GameSimulation caches leaderId & leaderboard accurately via stateVersion', () => {
+    const sim = new GameSimulation(GameConfig, new SeededRandom(555));
+    sim.startMatch('strawberry', 'You');
+    const v0 = sim.stateVersion;
+    assert.ok(v0 > 0);
+
+    const lb1 = sim.getLeaderboard(5);
+    const lb2 = sim.getLeaderboard(5);
+    assert.equal(lb1, lb2, 'Unchanged stateVersion should return cached leaderboard reference');
+    assert.equal(sim.getLeaderId(), lb1[0].id, 'Cached leaderId must match top leaderboard contestant');
+
+    // Capture territory to trigger stateVersion bump
+    const p = sim.player!;
+    const c = sim.grid.worldToGrid(p.x, p.z);
+    for (let x = c.gx + 8; x <= c.gx + 22; x++) sim.grid.setTrailCell(sim.grid.indexOf(x, c.gz - 4), p.id);
+    for (let z = c.gz - 4; z <= c.gz + 4; z++) sim.grid.setTrailCell(sim.grid.indexOf(c.gx + 22, z), p.id);
+    for (let x = c.gx + 8; x <= c.gx + 22; x++) sim.grid.setTrailCell(sim.grid.indexOf(x, c.gz + 4), p.id);
+    p.outside = true;
+    // Step back onto own cell to complete capture
+    sim.step(1 / 60);
+
+    assert.ok(sim.stateVersion > v0, 'Capture must increment stateVersion');
+    const lb3 = sim.getLeaderboard(5);
+    assert.ok(lb3 !== lb1, 'Leaderboard cache must refresh when stateVersion changes');
+    assert.equal(sim.getLeaderId(), p.id, 'Player with largest territory must become cached leaderId');
 });
 
 console.log(`\nALL ${passed}/${passed} CORE SIMULATION TESTS PASSED!`);

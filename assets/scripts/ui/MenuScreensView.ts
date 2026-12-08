@@ -111,12 +111,12 @@ export class MenuScreensView {
             width: 184,
         });
 
-        // Bold FRUIT.IO title
-        const titleLbl = UIBuilder.createLabel('GameTitle', startCard, 'FRUIT.IO', 46, new Color(255, 68, 108, 255), {
+        // Bold FRUITOPIA title
+        const titleLbl = UIBuilder.createLabel('GameTitle', startCard, 'FRUITOPIA', 42, new Color(255, 68, 108, 255), {
             bold: true,
             outlineColor: new Color(255, 198, 42, 255),
             outlineWidth: 4,
-            width: 310,
+            width: 320,
             height: 58,
         });
         titleLbl.node.setPosition(0, 164, 0);

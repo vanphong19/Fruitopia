@@ -21,15 +21,36 @@ interface LeaderboardRow {
     dot: Graphics;
     nameLabel: Label;
     pctLabel: Label;
+    lastActive: boolean;
+    lastIsPlayer: boolean | null;
+    lastHexCss: string;
+    lastNameText: string;
+    lastPctText: string;
 }
+
+interface NameTagEntry {
+    label: Label;
+    lastText: string;
+    lastIsPlayer: boolean | null;
+}
+
+const LB_PLAYER_COLOR = new Color(255, 238, 125, 255);
+const LB_BOT_COLOR = new Color(235, 244, 255, 255);
+const LB_PLAYER_BG_COLOR = new Color(255, 255, 255, 45);
+const TAG_PLAYER_COLOR = new Color(255, 244, 130, 255);
+const TAG_BOT_COLOR = new Color(255, 255, 255, 255);
+const TAG_CULL_HALF_X = 28;
+const TAG_CULL_NORTH_Z = -26;
+const TAG_CULL_SOUTH_Z = 16;
 
 /**
  * In-game HUD designed with safe-area anchors that stay clean and overlap-free
  * across both Desktop (1280x720) and Mobile Portrait (390x844):
  * - Top-left: Territory %, animated juice progress bar, Kills, Mute toggle
- * - Top-right: Top 5 Leaderboard (excluding eliminated fruits!)
+ * - Top-right: Top 5 Leaderboard (dirty-checked against simulation stateVersion)
  * - Bottom-right: Circular live minimap + player dot
- * - Dynamic: Floating virtual joystick, onboarding steer hint, capture/kill toast, floating 3D fruit nameplates
+ * - Dynamic: Pre-drawn movable virtual joystick (zero per-frame Graphics tessellation),
+ *   onboarding steer hint, capture/kill toast, and dirty-checked 3D fruit nameplates
  */
 export class HudView {
     public readonly root: Node;
@@ -43,20 +64,31 @@ export class HudView {
     private readonly _lbRows: LeaderboardRow[] = [];
     private readonly _minimapDot: Node;
     private readonly _minimapSize: number = 104;
-    private readonly _joystickGraphics: Graphics;
+    private readonly _joystickRoot: Node;
+    private readonly _joystickBase: Node;
+    private readonly _joystickKnob: Node;
     private readonly _toastNode: Node;
-    private readonly _toastBg: Graphics;
     private readonly _toastLabel: Label;
     private readonly _hintNode: Node;
     private readonly _nameTagRoot: Node;
-    private readonly _nameTags: Map<number, Label> = new Map();
+    private readonly _nameTags: Map<number, NameTagEntry> = new Map();
+    private readonly _seenTagIds: Set<number> = new Set();
 
     private _toastTimer: number = 0;
     private _hintTimer: number = 4.2;
     private _lastBarWidth: number = -1;
     private _lastBarThemeId: string = '';
+    private _lastStateVersion: number = -1;
+    private _lastPercentText: string = '';
+    private _lastKills: number = -1;
+    private _lastJoyOriginX: number = Number.NaN;
+    private _lastJoyOriginY: number = Number.NaN;
+    private _lastJoyKnobX: number = Number.NaN;
+    private _lastJoyKnobY: number = Number.NaN;
+
     private readonly _tmpScreenPos = new Vec3();
     private readonly _tmpWorldPos = new Vec3();
+    private readonly _tmpDotColor = new Color();
 
     constructor(
         canvasNode: Node,
@@ -74,10 +106,26 @@ export class HudView {
         this._nameTagRoot = UIBuilder.createUINode('NameTagsLayer', this.root);
         UIBuilder.stretchFull(this._nameTagRoot);
 
-        // Layer 1: Floating virtual joystick
-        const joyNode = UIBuilder.createUINode('VirtualJoystick', this.root);
-        UIBuilder.stretchFull(joyNode);
-        this._joystickGraphics = joyNode.addComponent(Graphics);
+        // Layer 1: Pre-drawn movable floating virtual joystick (ZERO Graphics.clear() per frame!)
+        this._joystickRoot = UIBuilder.createUINode('VirtualJoystick', this.root);
+        UIBuilder.stretchFull(this._joystickRoot);
+
+        this._joystickBase = UIBuilder.createUINode('JoystickBase', this._joystickRoot, 116, 116);
+        const baseG = this._joystickBase.addComponent(Graphics);
+        baseG.fillColor = new Color(18, 30, 50, 55);
+        baseG.strokeColor = new Color(255, 255, 255, 150);
+        baseG.lineWidth = 3;
+        baseG.circle(0, 0, 54);
+        baseG.fill();
+        baseG.stroke();
+
+        this._joystickKnob = UIBuilder.createUINode('JoystickKnob', this._joystickRoot, 44, 44);
+        const knobG = this._joystickKnob.addComponent(Graphics);
+        knobG.fillColor = new Color(255, 255, 255, 215);
+        knobG.circle(0, 0, 20);
+        knobG.fill();
+
+        this._joystickRoot.active = false;
 
         // Top-Left Stats Panel
         const statsW = 192;
@@ -203,7 +251,18 @@ export class HudView {
             });
             pctLabel.node.setPosition(56, 0, 0);
 
-            this._lbRows.push({ root: rowNode, bg, dot, nameLabel, pctLabel });
+            this._lbRows.push({
+                root: rowNode,
+                bg,
+                dot,
+                nameLabel,
+                pctLabel,
+                lastActive: true,
+                lastIsPlayer: null,
+                lastHexCss: '',
+                lastNameText: '',
+                lastPctText: '',
+            });
         }
 
         // Bottom-Right Circular Minimap
@@ -246,7 +305,7 @@ export class HudView {
 
         // Center-Top Transient Toast (+% / SLICED!)
         this._toastNode = UIBuilder.createUINode('EventToast', this.root, 240, 38);
-        this._toastBg = this._toastNode.addComponent(Graphics);
+        this._toastNode.addComponent(Graphics);
         UIBuilder.alignWidget(this._toastNode, { top: 18, horizontalCenter: 0 });
         this._toastLabel = UIBuilder.createLabel('ToastLabel', this._toastNode, '', 16, new Color(255, 255, 255, 255), {
             bold: true,
@@ -288,6 +347,10 @@ export class HudView {
             this._toastNode.active = false;
             this._lastBarWidth = -1;
             this._lastBarThemeId = '';
+            this._lastStateVersion = -1;
+            this._lastPercentText = '';
+            this._lastKills = -1;
+            this._joystickRoot.active = false;
         }
     }
 
@@ -314,45 +377,57 @@ export class HudView {
     ): void {
         if (!this.root.active) return;
 
-        // 1. Update personal territory % and progress bar
         const player = sim.player;
-        if (player) {
-            const pct = player.territoryPercent;
-            this._percentLabel.string = `${pct.toFixed(1)}%`;
-            this._killsLabel.string = `SLICED: ${player.kills}`;
+        const stateChanged = sim.stateVersion !== this._lastStateVersion;
 
-            const targetBarW = Math.max(8, Math.min(162, (pct / 100) * 162));
-            if (Math.abs(targetBarW - this._lastBarWidth) > 0.5 || this._lastBarThemeId !== player.theme.id) {
-                this._lastBarWidth = targetBarW;
-                this._lastBarThemeId = player.theme.id;
-                this._progressFill.clear();
-                const tc = player.theme.territoryColor;
-                this._progressFill.fillColor = new Color(tc.r, tc.g, tc.b, 255);
-                this._progressFill.roundRect(0, -5.5, targetBarW, 11, 5);
-                this._progressFill.fill();
+        // 1. Update personal territory %, kills, and leaderboard ONLY when simulation state changed
+        if (stateChanged) {
+            this._lastStateVersion = sim.stateVersion;
+            if (player) {
+                const pct = player.territoryPercent;
+                const pctText = `${pct.toFixed(1)}%`;
+                if (pctText !== this._lastPercentText) {
+                    this._lastPercentText = pctText;
+                    this._percentLabel.string = pctText;
+                }
+                if (player.kills !== this._lastKills) {
+                    this._lastKills = player.kills;
+                    this._killsLabel.string = `SLICED: ${player.kills}`;
+                }
+
+                const targetBarW = Math.max(8, Math.min(162, (pct / 100) * 162));
+                if (Math.abs(targetBarW - this._lastBarWidth) > 0.5 || this._lastBarThemeId !== player.theme.id) {
+                    this._lastBarWidth = targetBarW;
+                    this._lastBarThemeId = player.theme.id;
+                    this._progressFill.clear();
+                    const tc = player.theme.territoryColor;
+                    this._tmpDotColor.set(tc.r, tc.g, tc.b, 255);
+                    this._progressFill.fillColor = this._tmpDotColor;
+                    this._progressFill.roundRect(0, -5.5, targetBarW, 11, 5);
+                    this._progressFill.fill();
+                }
             }
 
-            // Update minimap player dot (note UI +Y is Up while world +Z is South/Down)
+            const entries = sim.getLeaderboard(5);
+            this._updateLeaderboard(entries);
+        }
+
+        // Update minimap player dot smoothly (UI +Y is Up while world +Z is South/Down)
+        if (player) {
             if (player.alive) {
-                this._minimapDot.active = true;
-                const halfWorld = this._config.WORLD_SIZE * 0.5;
-                const nx = player.x / halfWorld;
-                const nz = player.z / halfWorld;
+                if (!this._minimapDot.active) this._minimapDot.active = true;
+                const invHalfWorld = 2 / this._config.WORLD_SIZE;
                 const r = this._minimapSize * 0.5;
-                this._minimapDot.setPosition(nx * r, -nz * r, 0);
-            } else {
+                this._minimapDot.setPosition(player.x * invHalfWorld * r, -player.z * invHalfWorld * r, 0);
+            } else if (this._minimapDot.active) {
                 this._minimapDot.active = false;
             }
         }
 
-        // 2. Update Leaderboard (strictly active living fruits only!)
-        const entries = sim.getLeaderboard(5);
-        this._updateLeaderboard(entries);
+        // 2. Position pre-drawn Floating Virtual Joystick (zero Graphics rebuilds!)
+        this._updateJoystick(joystick);
 
-        // 3. Draw Floating Virtual Joystick
-        this._drawJoystick(joystick);
-
-        // 4. Update Toast & Onboarding Hint
+        // 3. Update Toast & Onboarding Hint
         if (this._toastTimer > 0) {
             this._toastTimer -= dt;
             if (this._toastTimer <= 0) {
@@ -366,7 +441,7 @@ export class HudView {
             }
         }
 
-        // 5. Update 3D->2D floating character name tags
+        // 4. Update 3D->2D floating character name tags (dirty-checked + offscreen culled)
         this._updateNameTags(sim.contestants, sim.getLeaderId(), cameraCtrl);
     }
 
@@ -374,51 +449,74 @@ export class HudView {
         for (let i = 0; i < this._lbRows.length; i++) {
             const row = this._lbRows[i];
             if (i >= entries.length) {
-                row.root.active = false;
+                if (row.lastActive) {
+                    row.root.active = false;
+                    row.lastActive = false;
+                }
                 continue;
             }
             const e = entries[i];
-            row.root.active = true;
-
-            row.bg.clear();
-            if (e.isPlayer) {
-                row.bg.fillColor = new Color(255, 255, 255, 45);
-                row.bg.roundRect(-86, -10, 172, 20, 7);
-                row.bg.fill();
+            if (!row.lastActive) {
+                row.root.active = true;
+                row.lastActive = true;
             }
 
-            row.dot.clear();
-            const c = new Color();
-            c.fromHEX(e.hexCss);
-            row.dot.fillColor = c;
-            row.dot.circle(0, 0, 5);
-            row.dot.fill();
+            if (row.lastIsPlayer !== e.isPlayer) {
+                row.lastIsPlayer = e.isPlayer;
+                row.bg.clear();
+                if (e.isPlayer) {
+                    row.bg.fillColor = LB_PLAYER_BG_COLOR;
+                    row.bg.roundRect(-86, -10, 172, 20, 7);
+                    row.bg.fill();
+                }
+                row.nameLabel.color = e.isPlayer ? LB_PLAYER_COLOR : LB_BOT_COLOR;
+            }
 
-            const prefix = i === 0 ? '* ' : `${i + 1}. `;
-            row.nameLabel.string = `${prefix}${e.name}`;
-            row.nameLabel.color = e.isPlayer
-                ? new Color(255, 238, 125, 255)
-                : new Color(235, 244, 255, 255);
-            row.pctLabel.string = `${e.percent.toFixed(1)}%`;
+            if (row.lastHexCss !== e.hexCss) {
+                row.lastHexCss = e.hexCss;
+                row.dot.clear();
+                this._tmpDotColor.fromHEX(e.hexCss);
+                row.dot.fillColor = this._tmpDotColor;
+                row.dot.circle(0, 0, 5);
+                row.dot.fill();
+            }
+
+            const nameText = i === 0 ? `* ${e.name}` : `${i + 1}. ${e.name}`;
+            if (row.lastNameText !== nameText) {
+                row.lastNameText = nameText;
+                row.nameLabel.string = nameText;
+            }
+
+            const pctText = `${e.percent.toFixed(1)}%`;
+            if (row.lastPctText !== pctText) {
+                row.lastPctText = pctText;
+                row.pctLabel.string = pctText;
+            }
         }
     }
 
-    private _drawJoystick(j: JoystickVisualState): void {
-        this._joystickGraphics.clear();
-        if (!j.active) return;
-
-        // Outer translucent ring
-        this._joystickGraphics.fillColor = new Color(18, 30, 50, 55);
-        this._joystickGraphics.strokeColor = new Color(255, 255, 255, 150);
-        this._joystickGraphics.lineWidth = 3;
-        this._joystickGraphics.circle(j.originX, j.originY, 54);
-        this._joystickGraphics.fill();
-        this._joystickGraphics.stroke();
-
-        // Inner thumb knob
-        this._joystickGraphics.fillColor = new Color(255, 255, 255, 215);
-        this._joystickGraphics.circle(j.knobX, j.knobY, 20);
-        this._joystickGraphics.fill();
+    private _updateJoystick(j: JoystickVisualState): void {
+        if (!j.active) {
+            if (this._joystickRoot.active) {
+                this._joystickRoot.active = false;
+            }
+            return;
+        }
+        if (!this._joystickRoot.active) {
+            this._joystickRoot.active = true;
+            this._lastJoyOriginX = Number.NaN;
+            this._lastJoyKnobX = Number.NaN;
+        }
+        if (j.originX !== this._lastJoyOriginX || j.originY !== this._lastJoyOriginY) {
+            this._lastJoyOriginX = j.originX;
+            this._lastJoyOriginY = j.originY;
+            this._joystickBase.setPosition(j.originX, j.originY, 0);
+        }
+        if (j.knobX !== this._lastJoyKnobX || j.knobY !== this._lastJoyKnobY) {
+            this._lastJoyKnobX = j.knobX;
+            this._lastJoyKnobY = j.knobY;
+            this._joystickKnob.setPosition(j.knobX, j.knobY, 0);
+        }
     }
 
     private _updateNameTags(
@@ -426,58 +524,81 @@ export class HudView {
         leaderId: number | null,
         cameraCtrl: CameraFollowController
     ): void {
-        const seen = new Set<number>();
-        const w = this._canvasTransform.width;
-        const h = this._canvasTransform.height;
+        const seen = this._seenTagIds;
+        seen.clear();
+        const halfW = this._canvasTransform.width * 0.52;
+        const halfH = this._canvasTransform.height * 0.52;
+        const camX = cameraCtrl.targetX;
+        const camZ = cameraCtrl.targetZ;
 
         for (let i = 0; i < contestants.length; i++) {
             const c = contestants[i];
             seen.add(c.id);
 
-            let lbl = this._nameTags.get(c.id);
-            if (!lbl) {
-                lbl = UIBuilder.createLabel(`Tag_${c.id}`, this._nameTagRoot, c.name, 14, new Color(255, 255, 255, 255), {
+            let entry = this._nameTags.get(c.id);
+            if (!entry) {
+                const lbl = UIBuilder.createLabel(`Tag_${c.id}`, this._nameTagRoot, c.name, 14, TAG_BOT_COLOR, {
                     bold: true,
                     outlineColor: new Color(20, 28, 44, 220),
                     outlineWidth: 2.5,
                     width: 130,
                 });
-                this._nameTags.set(c.id, lbl);
+                entry = { label: lbl, lastText: c.name, lastIsPlayer: null };
+                this._nameTags.set(c.id, entry);
             }
 
             if (!c.alive) {
-                lbl.node.active = false;
+                if (entry.label.node.active) entry.label.node.active = false;
                 continue;
             }
 
-            this._tmpWorldPos.set(c.x, 2.58, c.z);
+            // Cheap XZ offscreen rejection before 3D->2D projection
+            if (c.isBot) {
+                const dx = c.x - camX;
+                const dz = c.z - camZ;
+                if (Math.abs(dx) > TAG_CULL_HALF_X || dz < TAG_CULL_NORTH_Z || dz > TAG_CULL_SOUTH_Z) {
+                    if (entry.label.node.active) entry.label.node.active = false;
+                    continue;
+                }
+            }
+
+            // Match compact in-arena character height (~2.06 world units above ground)
+            this._tmpWorldPos.set(c.x, 2.06, c.z);
             cameraCtrl.camera.convertToUINode(this._tmpWorldPos, this._nameTagRoot, this._tmpScreenPos);
 
             const onScreen =
-                Math.abs(this._tmpScreenPos.x) < w * 0.52 &&
-                Math.abs(this._tmpScreenPos.y) < h * 0.52 &&
+                Math.abs(this._tmpScreenPos.x) < halfW &&
+                Math.abs(this._tmpScreenPos.y) < halfH &&
                 this._tmpScreenPos.z >= 0;
 
-            lbl.node.active = onScreen;
+            if (entry.label.node.active !== onScreen) {
+                entry.label.node.active = onScreen;
+            }
             if (onScreen) {
-                lbl.node.setPosition(this._tmpScreenPos.x, this._tmpScreenPos.y, 0);
-                lbl.string = leaderId === c.id ? `[#1] ${c.name}` : c.name;
-                lbl.color = !c.isBot
-                    ? new Color(255, 244, 130, 255)
-                    : new Color(255, 255, 255, 255);
+                entry.label.node.setPosition(this._tmpScreenPos.x, this._tmpScreenPos.y, 0);
+                const text = leaderId === c.id ? `[#1] ${c.name}` : c.name;
+                if (entry.lastText !== text) {
+                    entry.lastText = text;
+                    entry.label.string = text;
+                }
+                const isPlayer = !c.isBot;
+                if (entry.lastIsPlayer !== isPlayer) {
+                    entry.lastIsPlayer = isPlayer;
+                    entry.label.color = isPlayer ? TAG_PLAYER_COLOR : TAG_BOT_COLOR;
+                }
             }
         }
 
-        this._nameTags.forEach((lbl, id) => {
-            if (!seen.has(id)) {
-                lbl.node.active = false;
+        this._nameTags.forEach((entry, id) => {
+            if (!seen.has(id) && entry.label.node.active) {
+                entry.label.node.active = false;
             }
         });
     }
 
     public clearNameTags(): void {
-        this._nameTags.forEach((lbl) => {
-            if (lbl.node.isValid) lbl.node.destroy();
+        this._nameTags.forEach((entry) => {
+            if (entry.label.node.isValid) entry.label.node.destroy();
         });
         this._nameTags.clear();
     }

@@ -141,7 +141,8 @@ export class FruitPreviewStage {
 
         let entry = this._cache.get(theme.id);
         if (!entry) {
-            const fitted = this._characterView.createFittedFruitNode(theme);
+            // Keep preview medallion large & showcase-sized while in-arena characters are slightly more compact
+            const fitted = this._characterView.createFittedFruitNode(theme, 1.28);
             this._setLayerRecursive(fitted.node, PREVIEW_LAYER);
             this._turntable.addChild(fitted.node);
             entry = { node: fitted.node, ownedMaterials: fitted.ownedMaterials };

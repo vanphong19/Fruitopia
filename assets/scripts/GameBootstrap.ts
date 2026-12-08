@@ -4,17 +4,21 @@ import {
     Canvas,
     Color,
     Component,
+    ImageAsset,
     Layers,
     Node,
     Prefab,
     ResolutionPolicy,
+    SpriteFrame,
     UITransform,
     Vec3,
     Widget,
     director,
+    game,
     profiler,
     resources,
     screen,
+    sys,
     view,
 } from 'cc';
 import { SoundSynth } from './audio/SoundSynth';
@@ -36,6 +40,7 @@ import { TrailRenderer } from './rendering/TrailRenderer';
 import { VfxManager } from './rendering/VfxManager';
 import { HudView } from './ui/HudView';
 import { MenuScreensView } from './ui/MenuScreensView';
+import { SplashScreenView } from './ui/SplashScreenView';
 
 const { ccclass } = _decorator;
 
@@ -94,14 +99,38 @@ export class GameBootstrap extends Component {
     private _inputCtrl!: InputController;
     private _hud!: HudView;
     private _menus!: MenuScreensView;
+    private _splash: SplashScreenView | null = null;
 
     private _selectedFruitId: string = RANDOM_FRUIT_ID;
     private _bestPercent: number = 0;
+    private _worldBuilt: boolean = false;
     private _ready: boolean = false;
     private _fpsSmooth: number = 60;
+    private _qaTelemetry: FruitIOQATelemetry | null = null;
+    private _qaLastStateVersion: number = -1;
+    private _qaLastLoadedCount: number = -1;
+    private readonly _qaPlayerSnap = {
+        alive: false,
+        x: 0,
+        z: 0,
+        angle: 0,
+        outside: false,
+        trailPoints: 0,
+        territoryPercent: 0,
+        peakPercent: 0,
+        kills: 0,
+    };
 
     protected onLoad(): void {
         profiler.hideStats();
+        game.frameRate = 60;
+        if (typeof document !== 'undefined') {
+            document.title = 'Fruitopia';
+        }
+        // Cap runaway 3x Retina GPU fill-rate on high-PPI mobile web browsers while keeping desktop/1x crisp
+        if (sys.isMobile && sys.isBrowser && screen.devicePixelRatio > 2.0) {
+            view.enableRetina(false);
+        }
         this._applyResponsiveResolution();
         screen.on('window-resize', this._applyResponsiveResolution, this);
 
@@ -158,10 +187,48 @@ export class GameBootstrap extends Component {
                 this._enterMenuAttract();
             },
         });
+        this._menus.hideAll();
 
-        // 3. Load all GLB fruit prefabs from assets/resources/models/ FIRST so Cocos registers
+        // 3. Show Fruitopia Splash Screen with live progress bar immediately on frame 0
+        // Prefer imported SpriteFrame (supports GPU compression & ref-counted VRAM release), with ImageAsset fallback
+        this._splash = new SplashScreenView(canvasNode);
+        this._splash.setProgress(0.08, 'LOADING FRUITOPIA...');
+        this._loadSplashArtwork();
+
+        // 4. Load all GLB fruit prefabs from assets/resources/models/ FIRST so Cocos registers
         // builtin-standard EffectAsset before constructing 3D lit renderers.
         this._loadFruitModels(mainCam, canvasNode);
+    }
+
+    private _loadSplashArtwork(): void {
+        resources.load('textures/splash_bg/spriteFrame', SpriteFrame, (sfErr, spriteFrame) => {
+            if (!this.isValid || !this._splash || this._splash.isFinished) {
+                if (!sfErr && spriteFrame) {
+                    spriteFrame.addRef();
+                    spriteFrame.decRef();
+                }
+                return;
+            }
+            if (!sfErr && spriteFrame) {
+                this._splash.setSplashSpriteFrame(spriteFrame);
+                this._splash.setProgress(0.14, 'LOADING FRUITS...');
+                return;
+            }
+            // Fallback when splash_bg.jpg has not yet been switched to Type = sprite-frame in Inspector
+            resources.load('textures/splash_bg', ImageAsset, (imgErr, imgAsset) => {
+                if (!this.isValid || !this._splash || this._splash.isFinished) {
+                    if (!imgErr && imgAsset) {
+                        imgAsset.addRef();
+                        imgAsset.decRef();
+                    }
+                    return;
+                }
+                if (!imgErr && imgAsset) {
+                    this._splash.setSplashImage(imgAsset);
+                    this._splash.setProgress(0.14, 'LOADING FRUITS...');
+                }
+            });
+        });
     }
 
     private _loadFruitModels(mainCam: Camera, canvasNode: Node): void {
@@ -174,58 +241,89 @@ export class GameBootstrap extends Component {
             }
         }
 
-        resources.loadDir('models', Prefab, (err, prefabs) => {
-            if (!this.isValid || !this._worldRoot || !this._worldRoot.isValid) return;
+        resources.loadDir(
+            'models',
+            Prefab,
+            (finished, total) => {
+                if (!this.isValid || !this._splash) return;
+                const frac = total > 0 ? Math.min(1, finished / total) : 0.5;
+                // Map GLB prefab loading across 14%..86% of the splash progress bar
+                this._splash.setProgress(0.14 + frac * 0.72, 'LOADING FRUITS...');
+            },
+            (err, prefabs) => {
+                if (!this.isValid || !this._worldRoot || !this._worldRoot.isValid) return;
 
-            const prefabMap = new Map<string, Prefab>();
-            const isOptMap = new Map<string, boolean>();
+                if (this._splash) {
+                    this._splash.setProgress(0.9, 'PREPARING ARENA...');
+                }
 
-            if (!err && prefabs && prefabs.length > 0) {
-                for (let i = 0; i < prefabs.length; i++) {
-                    const p = prefabs[i];
-                    const rawName = resolveFruitNameFromAsset(
-                        pathByUuid.get(p.uuid),
-                        p.name,
-                        p.data ? p.data.name : ''
-                    );
-                    const id = normalizeFruitId(rawName);
-                    if (!id || id === RANDOM_FRUIT_ID) continue;
-                    const isOpt = /[-_\s]opt$/i.test(rawName.replace(/\.prefab$/i, ''));
-                    if (!prefabMap.has(id) || (isOpt && !isOptMap.get(id))) {
-                        prefabMap.set(id, p);
-                        isOptMap.set(id, isOpt);
+                const prefabMap = new Map<string, Prefab>();
+                const isOptMap = new Map<string, boolean>();
+
+                if (!err && prefabs && prefabs.length > 0) {
+                    for (let i = 0; i < prefabs.length; i++) {
+                        const p = prefabs[i];
+                        const rawName = resolveFruitNameFromAsset(
+                            pathByUuid.get(p.uuid),
+                            p.name,
+                            p.data ? p.data.name : ''
+                        );
+                        const id = normalizeFruitId(rawName);
+                        if (!id || id === RANDOM_FRUIT_ID) continue;
+                        const isOpt = /[-_\s]opt$/i.test(rawName.replace(/\.prefab$/i, ''));
+                        if (!prefabMap.has(id) || (isOpt && !isOptMap.get(id))) {
+                            prefabMap.set(id, p);
+                            isOptMap.set(id, isOpt);
+                        }
                     }
                 }
+
+                // Build 3D World, Renderers & HUD now that dynamic GLB prefabs & builtin-standard are loaded
+                this._cameraCtrl = new CameraFollowController(mainCam.node, mainCam, GameConfig);
+                this._arenaEnv = new ArenaEnvironment(this._worldRoot, GameConfig);
+                this._territoryRenderer = new TerritoryRenderer(this._worldRoot, GameConfig);
+                this._trailRenderer = new TrailRenderer(this._worldRoot, GameConfig);
+                this._characterView = new FruitCharacterView(this._worldRoot);
+                this._vfx = new VfxManager(this._worldRoot);
+                this._hud = new HudView(canvasNode, GameConfig, this._territoryRenderer.minimapTexture, () => {
+                    this._sound.unlock();
+                    return this._sound.toggleMute();
+                });
+
+                // Keep Splash Screen strictly above Start Menu & HUD while it completes fade-out
+                if (this._splash && this._splash.root.isValid) {
+                    this._splash.root.setSiblingIndex(canvasNode.children.length - 1);
+                }
+
+                const catalog = buildFruitCatalog(Array.from(prefabMap.keys()));
+                this._characterView.setPrefabMap(prefabMap);
+                this._previewStage = new FruitPreviewStage(this._worldRoot, this._characterView);
+                this._previewStage.setCatalog(catalog);
+                this._previewStage.setSelectedFruit(this._selectedFruitId);
+                this._menus.setPreviewTexture(this._previewStage.renderTexture);
+                this._sim.setAvailableThemes(catalog);
+                this._menus.setAvailableFruits(catalog, this._selectedFruitId);
+                this._finishStartup();
             }
-
-            // Build 3D World, Renderers & HUD now that dynamic GLB prefabs & builtin-standard are loaded
-            this._cameraCtrl = new CameraFollowController(mainCam.node, mainCam, GameConfig);
-            this._arenaEnv = new ArenaEnvironment(this._worldRoot, GameConfig);
-            this._territoryRenderer = new TerritoryRenderer(this._worldRoot, GameConfig);
-            this._trailRenderer = new TrailRenderer(this._worldRoot, GameConfig);
-            this._characterView = new FruitCharacterView(this._worldRoot);
-            this._vfx = new VfxManager(this._worldRoot);
-            this._hud = new HudView(canvasNode, GameConfig, this._territoryRenderer.minimapTexture, () => {
-                this._sound.unlock();
-                return this._sound.toggleMute();
-            });
-
-            const catalog = buildFruitCatalog(Array.from(prefabMap.keys()));
-            this._characterView.setPrefabMap(prefabMap);
-            this._previewStage = new FruitPreviewStage(this._worldRoot, this._characterView);
-            this._previewStage.setCatalog(catalog);
-            this._previewStage.setSelectedFruit(this._selectedFruitId);
-            this._menus.setPreviewTexture(this._previewStage.renderTexture);
-            this._sim.setAvailableThemes(catalog);
-            this._menus.setAvailableFruits(catalog, this._selectedFruitId);
-            this._finishStartup();
-        });
+        );
     }
 
     private _finishStartup(): void {
-        this._ready = true;
+        this._worldBuilt = true;
         this._enterMenuAttract();
-        this._publishQA();
+        if (this._splash && !this._splash.isFinished) {
+            this._splash.setProgress(0.96, 'READY TO PLAY!');
+            this._splash.markAssetsReady(() => {
+                this._splash = null;
+                if (!this.isValid) return;
+                this._ready = true;
+                this._publishQA(true);
+            });
+        } else {
+            this._splash = null;
+            this._ready = true;
+            this._publishQA(true);
+        }
     }
 
     private _enterMenuAttract(): void {
@@ -240,7 +338,8 @@ export class GameBootstrap extends Component {
             this._previewStage.setActive(true);
         }
         this._cameraCtrl.snapTo(0, 0);
-        this._publishQA();
+        this._vfx.setCameraFocus(0, 0);
+        this._publishQA(true);
     }
 
     private _startPlayableMatch(): void {
@@ -256,8 +355,9 @@ export class GameBootstrap extends Component {
         this._hud.setVisible(true);
         if (this._sim.player) {
             this._cameraCtrl.snapTo(this._sim.player.x, this._sim.player.z);
+            this._vfx.setCameraFocus(this._sim.player.x, this._sim.player.z);
         }
-        this._publishQA();
+        this._publishQA(true);
     }
 
     private _resetVisualPools(): void {
@@ -268,7 +368,10 @@ export class GameBootstrap extends Component {
     }
 
     protected update(dt: number): void {
-        if (!this._ready) return;
+        if (this._splash && !this._splash.isFinished) {
+            this._splash.update(dt);
+        }
+        if (!this._worldBuilt) return;
 
         if (dt > 0.0001) {
             this._fpsSmooth += (Math.min(120, 1 / dt) - this._fpsSmooth) * 0.1;
@@ -282,15 +385,19 @@ export class GameBootstrap extends Component {
             }
         }
 
-        // 2. Advance pure game simulation
+        // 2. Advance pure game simulation & update camera focus first so culling uses fresh coordinates
         this._sim.step(dt);
+        this._cameraCtrl.update(this._sim, dt);
+        const camX = this._cameraCtrl.targetX;
+        const camZ = this._cameraCtrl.targetZ;
+        this._vfx.setCameraFocus(camX, camZ);
 
         // 3. Handle emitted gameplay events (VFX, Audio, Toasts, Game Over / Victory)
         const events = this._sim.consumeEvents();
         for (let i = 0; i < events.length; i++) {
             const e = events[i];
             if (e.type === 'SPAWN') {
-                this._vfx.spawnGlowRing(e.x, e.z, e.theme.territoryColor, 3.8);
+                this._vfx.spawnGlowRing(e.x, e.z, e.theme.territoryColor, 3.2);
             } else if (e.type === 'CAPTURE') {
                 this._vfx.spawnCaptureSplash(e.x, e.z, e.theme.territoryColor, e.deltaPercent);
                 if (e.isPlayer) {
@@ -335,11 +442,10 @@ export class GameBootstrap extends Component {
             }
         }
 
-        // 4. Sync all 3D visual renderers & camera
-        this._territoryRenderer.rebuildIfDirty(this._sim.grid, this._sim.contestants);
-        this._trailRenderer.sync(this._sim.contestants);
-        this._characterView.sync(this._sim.contestants, this._sim.getLeaderId(), dt);
-        this._cameraCtrl.update(this._sim, dt);
+        // 4. Sync all 3D visual renderers with camera-focus frustum culling
+        this._territoryRenderer.rebuildIfDirty(this._sim.grid, this._sim.contestants, dt);
+        this._trailRenderer.sync(this._sim.contestants, camX, camZ);
+        this._characterView.sync(this._sim.contestants, this._sim.getLeaderId(), dt, camX, camZ);
         this._vfx.update(dt);
         if (this._previewStage) {
             this._previewStage.update(dt);
@@ -438,69 +544,112 @@ export class GameBootstrap extends Component {
         }
     }
 
-    private _publishQA(): void {
+    private _publishQA(forceRefreshCollections: boolean = false): void {
         if (typeof window === 'undefined') return;
-        const p = this._sim.player;
-        const cp = this._cameraCtrl ? this._cameraCtrl.cameraNode.position : Vec3.ZERO;
-        const telemetry: FruitIOQATelemetry = {
-            ready: this._ready,
-            modelsLoaded: this._characterView ? this._characterView.loadedModelCount : 0,
-            loadedModelIds: this._characterView ? this._characterView.loadedModelIds : [],
-            phase: this._sim.phase,
-            selectedFruit: this._selectedFruitId,
-            activePlayerFruit: p ? p.theme.id : null,
-            activeBotFruits: this._sim.contestants.filter((c) => c.isBot && c.alive).map((c) => c.theme.id),
-            fps: Math.round(this._fpsSmooth),
-            player: p
-                ? {
-                      alive: p.alive,
-                      x: Number(p.x.toFixed(2)),
-                      z: Number(p.z.toFixed(2)),
-                      angle: Number(p.angle.toFixed(3)),
-                      outside: p.outside,
-                      trailPoints: p.trailPoints.length,
-                      territoryPercent: Number(p.territoryPercent.toFixed(2)),
-                      peakPercent: Number(p.peakPercent.toFixed(2)),
-                      kills: p.kills,
-                  }
-                : null,
-            aliveBots: this._sim.contestants.filter((c) => c.isBot && c.alive).length,
-            leaderboard: this._sim.getLeaderboard(5).map((e) => ({
-                name: e.name,
-                percent: Number(e.percent.toFixed(2)),
-                isPlayer: e.isPlayer,
-            })),
-            cameraPos: {
-                x: Number(cp.x.toFixed(2)),
-                y: Number(cp.y.toFixed(2)),
-                z: Number(cp.z.toFixed(2)),
-            },
-            actions: {
-                startMatch: (fruitId?: string) => {
-                    if (fruitId) {
+
+        if (!this._qaTelemetry) {
+            this._qaTelemetry = {
+                ready: false,
+                modelsLoaded: 0,
+                loadedModelIds: [],
+                phase: this._sim.phase,
+                selectedFruit: this._selectedFruitId,
+                activePlayerFruit: null,
+                activeBotFruits: [],
+                fps: 60,
+                player: null,
+                aliveBots: 0,
+                leaderboard: [],
+                cameraPos: { x: 0, y: 0, z: 0 },
+                actions: {
+                    startMatch: (fruitId?: string) => {
+                        if (fruitId) {
+                            this._selectedFruitId = fruitId;
+                            this._menus.highlightSelectedFruit(fruitId);
+                        }
+                        this._startPlayableMatch();
+                    },
+                    restartMatch: () => this._startPlayableMatch(),
+                    backToMenu: () => this._enterMenuAttract(),
+                    selectFruit: (fruitId: string) => {
                         this._selectedFruitId = fruitId;
                         this._menus.highlightSelectedFruit(fruitId);
-                    }
-                    this._startPlayableMatch();
+                        if (this._previewStage) {
+                            this._previewStage.setSelectedFruit(fruitId);
+                        }
+                    },
+                    cycleFruit: (delta: number) => this._menus.cycleFruit(delta),
+                    forceSelfEliminate: () => {
+                        if (this._sim.player && this._sim.player.alive) {
+                            this._sim.eliminateContestant(this._sim.player, null, 'Sliced into your own juice trail!');
+                        }
+                    },
                 },
-                restartMatch: () => this._startPlayableMatch(),
-                backToMenu: () => this._enterMenuAttract(),
-                selectFruit: (fruitId: string) => {
-                    this._selectedFruitId = fruitId;
-                    this._menus.highlightSelectedFruit(fruitId);
-                    if (this._previewStage) {
-                        this._previewStage.setSelectedFruit(fruitId);
-                    }
-                },
-                cycleFruit: (delta: number) => this._menus.cycleFruit(delta),
-                forceSelfEliminate: () => {
-                    if (this._sim.player && this._sim.player.alive) {
-                        this._sim.eliminateContestant(this._sim.player, null, 'Sliced into your own juice trail!');
-                    }
-                },
-            },
-        };
-        (window as unknown as { __FRUIT_IO_QA__?: FruitIOQATelemetry }).__FRUIT_IO_QA__ = telemetry;
+            };
+            (window as unknown as { __FRUIT_IO_QA__?: FruitIOQATelemetry }).__FRUIT_IO_QA__ = this._qaTelemetry;
+        }
+
+        const t = this._qaTelemetry;
+        t.ready = this._ready;
+        t.phase = this._sim.phase;
+        t.selectedFruit = this._selectedFruitId;
+        t.fps = Math.round(this._fpsSmooth);
+
+        const loadedCount = this._characterView ? this._characterView.loadedModelCount : 0;
+        if (loadedCount !== this._qaLastLoadedCount) {
+            this._qaLastLoadedCount = loadedCount;
+            t.modelsLoaded = loadedCount;
+            t.loadedModelIds = this._characterView ? this._characterView.loadedModelIds : [];
+        }
+
+        const p = this._sim.player;
+        if (p) {
+            const ps = this._qaPlayerSnap;
+            ps.alive = p.alive;
+            ps.x = Math.round(p.x * 100) / 100;
+            ps.z = Math.round(p.z * 100) / 100;
+            ps.angle = Math.round(p.angle * 1000) / 1000;
+            ps.outside = p.outside;
+            ps.trailPoints = p.trailPoints.length;
+            ps.territoryPercent = Math.round(p.territoryPercent * 100) / 100;
+            ps.peakPercent = Math.round(p.peakPercent * 100) / 100;
+            ps.kills = p.kills;
+            t.player = ps;
+            t.activePlayerFruit = p.theme.id;
+        } else {
+            t.player = null;
+            t.activePlayerFruit = null;
+        }
+
+        const cp = this._cameraCtrl ? this._cameraCtrl.cameraNode.position : Vec3.ZERO;
+        t.cameraPos.x = Math.round(cp.x * 100) / 100;
+        t.cameraPos.y = Math.round(cp.y * 100) / 100;
+        t.cameraPos.z = Math.round(cp.z * 100) / 100;
+
+        if (forceRefreshCollections || this._qaLastStateVersion !== this._sim.stateVersion) {
+            this._qaLastStateVersion = this._sim.stateVersion;
+            const botFruits = t.activeBotFruits;
+            botFruits.length = 0;
+            const contestants = this._sim.contestants;
+            for (let i = 0; i < contestants.length; i++) {
+                const c = contestants[i];
+                if (c.isBot && c.alive) {
+                    botFruits.push(c.theme.id);
+                }
+            }
+            t.aliveBots = botFruits.length;
+
+            const lb = this._sim.getLeaderboard(5);
+            const outLb = t.leaderboard;
+            outLb.length = 0;
+            for (let i = 0; i < lb.length; i++) {
+                outLb.push({
+                    name: lb[i].name,
+                    percent: Math.round(lb[i].percent * 100) / 100,
+                    isPlayer: lb[i].isPlayer,
+                });
+            }
+        }
     }
 
     private _applyResponsiveResolution(): void {
@@ -512,11 +661,18 @@ export class GameBootstrap extends Component {
             // Desktop / Landscape: crisp 640 logical height with full edge-to-edge width
             view.setDesignResolutionSize(960, 640, ResolutionPolicy.FIXED_HEIGHT);
         }
+        if (this._splash && !this._splash.isFinished) {
+            this._splash.refreshLayout();
+        }
     }
 
     protected onDestroy(): void {
         screen.off('window-resize', this._applyResponsiveResolution, this);
         if (this._inputCtrl) this._inputCtrl.destroy();
+        if (this._splash) {
+            this._splash.destroy();
+            this._splash = null;
+        }
         if (this._hud) this._hud.destroy();
         if (this._menus) this._menus.destroy();
         if (this._vfx) this._vfx.destroy();

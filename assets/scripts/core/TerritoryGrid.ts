@@ -8,6 +8,16 @@ export interface GridCoord {
     gz: number;
 }
 
+export interface GridDirtyRect {
+    minX: number;
+    maxX: number;
+    minZ: number;
+    maxZ: number;
+}
+
+const MAX_DIRTY_RECTS = 4;
+const DIRTY_MERGE_PAD = 12;
+
 export interface CaptureResult {
     readonly trailCellsConverted: number;
     readonly interiorCellsCaptured: number;
@@ -30,11 +40,22 @@ export class TerritoryGrid {
     public readonly trailGrid: Uint8Array;
     public totalPlayableCells: number = 0;
     public dirty: boolean = true;
+    public fullDirty: boolean = true;
 
     private readonly _bfsVisited: Uint8Array;
     private readonly _bfsQueue: Int32Array;
     private readonly _ownerCounts: Int32Array;
     private readonly _stolenFlags: Uint8Array;
+    private readonly _ownerMinX: Int16Array;
+    private readonly _ownerMaxX: Int16Array;
+    private readonly _ownerMinZ: Int16Array;
+    private readonly _ownerMaxZ: Int16Array;
+    private readonly _trailMinX: Int16Array;
+    private readonly _trailMaxX: Int16Array;
+    private readonly _trailMinZ: Int16Array;
+    private readonly _trailMaxZ: Int16Array;
+    private readonly _dirtyRects: GridDirtyRect[];
+    private _dirtyRectCount: number = 0;
 
     constructor(config: IGameConfig = GameConfig) {
         this.config = config;
@@ -47,7 +68,72 @@ export class TerritoryGrid {
         this._bfsQueue = new Int32Array(total);
         this._ownerCounts = new Int32Array(256);
         this._stolenFlags = new Uint8Array(256);
+        this._ownerMinX = new Int16Array(256);
+        this._ownerMaxX = new Int16Array(256);
+        this._ownerMinZ = new Int16Array(256);
+        this._ownerMaxZ = new Int16Array(256);
+        this._trailMinX = new Int16Array(256);
+        this._trailMaxX = new Int16Array(256);
+        this._trailMinZ = new Int16Array(256);
+        this._trailMaxZ = new Int16Array(256);
+        this._dirtyRects = [];
+        for (let i = 0; i < MAX_DIRTY_RECTS; i++) {
+            this._dirtyRects.push({ minX: 0, maxX: 0, minZ: 0, maxZ: 0 });
+        }
         this.reset();
+    }
+
+    public get dirtyRects(): readonly GridDirtyRect[] {
+        return this._dirtyRects;
+    }
+
+    public get dirtyRectCount(): number {
+        return this._dirtyRectCount;
+    }
+
+    public clearDirty(): void {
+        this.dirty = false;
+        this.fullDirty = false;
+        this._dirtyRectCount = 0;
+    }
+
+    public markDirtyRect(minX: number, maxX: number, minZ: number, maxZ: number): void {
+        const maxIdx = this.size - 1;
+        const x0 = minX < 0 ? 0 : minX > maxIdx ? maxIdx : minX;
+        const x1 = maxX < 0 ? 0 : maxX > maxIdx ? maxIdx : maxX;
+        const z0 = minZ < 0 ? 0 : minZ > maxIdx ? maxIdx : minZ;
+        const z1 = maxZ < 0 ? 0 : maxZ > maxIdx ? maxIdx : maxZ;
+        if (x0 > x1 || z0 > z1) return;
+
+        this.dirty = true;
+        if (this.fullDirty) return;
+
+        // Merge with an overlapping or nearby dirty rect to avoid duplicate sub-uploads
+        for (let i = 0; i < this._dirtyRectCount; i++) {
+            const r = this._dirtyRects[i];
+            if (
+                x0 <= r.maxX + DIRTY_MERGE_PAD &&
+                x1 >= r.minX - DIRTY_MERGE_PAD &&
+                z0 <= r.maxZ + DIRTY_MERGE_PAD &&
+                z1 >= r.minZ - DIRTY_MERGE_PAD
+            ) {
+                if (x0 < r.minX) r.minX = x0;
+                if (x1 > r.maxX) r.maxX = x1;
+                if (z0 < r.minZ) r.minZ = z0;
+                if (z1 > r.maxZ) r.maxZ = z1;
+                return;
+            }
+        }
+
+        if (this._dirtyRectCount < MAX_DIRTY_RECTS) {
+            const dst = this._dirtyRects[this._dirtyRectCount++];
+            dst.minX = x0;
+            dst.maxX = x1;
+            dst.minZ = z0;
+            dst.maxZ = z1;
+        } else {
+            this.fullDirty = true;
+        }
     }
 
     public reset(): void {
@@ -57,6 +143,14 @@ export class TerritoryGrid {
         let playable = 0;
 
         this._ownerCounts.fill(0);
+        this._ownerMinX.fill(s);
+        this._ownerMaxX.fill(-1);
+        this._ownerMinZ.fill(s);
+        this._ownerMaxZ.fill(-1);
+        this._trailMinX.fill(s);
+        this._trailMaxX.fill(-1);
+        this._trailMinZ.fill(s);
+        this._trailMaxZ.fill(-1);
         for (let gz = 0; gz < s; gz++) {
             const dz = gz - c + 0.5;
             const row = gz * s;
@@ -74,6 +168,8 @@ export class TerritoryGrid {
         }
         this.totalPlayableCells = playable;
         this.dirty = true;
+        this.fullDirty = true;
+        this._dirtyRectCount = 0;
     }
 
     public worldToGrid(wx: number, wz: number): GridCoord {
@@ -128,6 +224,10 @@ export class TerritoryGrid {
         const rCeil = Math.ceil(radiusCells);
         const rSq = radiusCells * radiusCells;
         let stamped = 0;
+        let minX = s;
+        let maxX = -1;
+        let minZ = s;
+        let maxZ = -1;
 
         for (let dz = -rCeil; dz <= rCeil; dz++) {
             const gz = cz + dz;
@@ -145,12 +245,20 @@ export class TerritoryGrid {
                     this.ownerGrid[idx] = ownerId;
                     this._ownerCounts[ownerId]++;
                     stamped++;
+                    if (gx < minX) minX = gx;
+                    if (gx > maxX) maxX = gx;
+                    if (gz < minZ) minZ = gz;
+                    if (gz > maxZ) maxZ = gz;
                 }
             }
         }
 
         if (stamped > 0) {
-            this.dirty = true;
+            if (minX < this._ownerMinX[ownerId]) this._ownerMinX[ownerId] = minX;
+            if (maxX > this._ownerMaxX[ownerId]) this._ownerMaxX[ownerId] = maxX;
+            if (minZ < this._ownerMinZ[ownerId]) this._ownerMinZ[ownerId] = minZ;
+            if (maxZ > this._ownerMaxZ[ownerId]) this._ownerMaxZ[ownerId] = maxZ;
+            this.markDirtyRect(minX, maxX, minZ, maxZ);
         }
         return stamped;
     }
@@ -207,33 +315,98 @@ export class TerritoryGrid {
     public setTrailCell(idx: number, ownerId: number): void {
         if (idx >= 0 && idx < this.trailGrid.length && this.ownerGrid[idx] !== CELL_OUTSIDE) {
             this.trailGrid[idx] = ownerId;
+            if (ownerId > 0) {
+                const s = this.size;
+                const gx = idx % s;
+                const gz = (idx / s) | 0;
+                if (gx < this._trailMinX[ownerId]) this._trailMinX[ownerId] = gx;
+                if (gx > this._trailMaxX[ownerId]) this._trailMaxX[ownerId] = gx;
+                if (gz < this._trailMinZ[ownerId]) this._trailMinZ[ownerId] = gz;
+                if (gz > this._trailMaxZ[ownerId]) this._trailMaxZ[ownerId] = gz;
+            }
         }
     }
 
     public clearTrail(ownerId: number): void {
-        const len = this.trailGrid.length;
-        for (let i = 0; i < len; i++) {
-            if (this.trailGrid[i] === ownerId) {
-                this.trailGrid[i] = CELL_EMPTY;
+        const minX = this._trailMinX[ownerId];
+        const maxX = this._trailMaxX[ownerId];
+        const minZ = this._trailMinZ[ownerId];
+        const maxZ = this._trailMaxZ[ownerId];
+        if (minX <= maxX && minZ <= maxZ) {
+            const s = this.size;
+            const trail = this.trailGrid;
+            for (let gz = minZ; gz <= maxZ; gz++) {
+                const row = gz * s;
+                for (let gx = minX; gx <= maxX; gx++) {
+                    const idx = row + gx;
+                    if (trail[idx] === ownerId) {
+                        trail[idx] = CELL_EMPTY;
+                    }
+                }
             }
         }
+        this._trailMinX[ownerId] = this.size;
+        this._trailMaxX[ownerId] = -1;
+        this._trailMinZ[ownerId] = this.size;
+        this._trailMaxZ[ownerId] = -1;
     }
 
     public clearOwner(ownerId: number): void {
-        const len = this.ownerGrid.length;
+        const s = this.size;
+        const oMinX = this._ownerMinX[ownerId];
+        const oMaxX = this._ownerMaxX[ownerId];
+        const oMinZ = this._ownerMinZ[ownerId];
+        const oMaxZ = this._ownerMaxZ[ownerId];
+        const tMinX = this._trailMinX[ownerId];
+        const tMaxX = this._trailMaxX[ownerId];
+        const tMinZ = this._trailMinZ[ownerId];
+        const tMaxZ = this._trailMaxZ[ownerId];
+
+        const scanMinX = Math.min(oMinX, tMinX);
+        const scanMaxX = Math.max(oMaxX, tMaxX);
+        const scanMinZ = Math.min(oMinZ, tMinZ);
+        const scanMaxZ = Math.max(oMaxZ, tMaxZ);
+
         let changed = false;
-        for (let i = 0; i < len; i++) {
-            if (this.ownerGrid[i] === ownerId) {
-                this.ownerGrid[i] = CELL_EMPTY;
-                changed = true;
-            }
-            if (this.trailGrid[i] === ownerId) {
-                this.trailGrid[i] = CELL_EMPTY;
+        let dMinX = s;
+        let dMaxX = -1;
+        let dMinZ = s;
+        let dMaxZ = -1;
+
+        if (scanMinX <= scanMaxX && scanMinZ <= scanMaxZ) {
+            const owner = this.ownerGrid;
+            const trail = this.trailGrid;
+            for (let gz = scanMinZ; gz <= scanMaxZ; gz++) {
+                const row = gz * s;
+                for (let gx = scanMinX; gx <= scanMaxX; gx++) {
+                    const idx = row + gx;
+                    if (owner[idx] === ownerId) {
+                        owner[idx] = CELL_EMPTY;
+                        changed = true;
+                        if (gx < dMinX) dMinX = gx;
+                        if (gx > dMaxX) dMaxX = gx;
+                        if (gz < dMinZ) dMinZ = gz;
+                        if (gz > dMaxZ) dMaxZ = gz;
+                    }
+                    if (trail[idx] === ownerId) {
+                        trail[idx] = CELL_EMPTY;
+                    }
+                }
             }
         }
+
         this._ownerCounts[ownerId] = 0;
+        this._ownerMinX[ownerId] = s;
+        this._ownerMaxX[ownerId] = -1;
+        this._ownerMinZ[ownerId] = s;
+        this._ownerMaxZ[ownerId] = -1;
+        this._trailMinX[ownerId] = s;
+        this._trailMaxX[ownerId] = -1;
+        this._trailMinZ[ownerId] = s;
+        this._trailMaxZ[ownerId] = -1;
+
         if (changed) {
-            this.dirty = true;
+            this.markDirtyRect(dMinX, dMaxX, dMinZ, dMaxZ);
         }
     }
 
@@ -255,13 +428,22 @@ export class TerritoryGrid {
         let maxX = -1;
         let minZ = s;
         let maxZ = -1;
+        let gainMinX = s;
+        let gainMaxX = -1;
+        let gainMinZ = s;
+        let gainMaxZ = -1;
         let trailConverted = 0;
         let sumGx = 0;
         let sumGz = 0;
 
-        for (let gz = 0; gz < s; gz++) {
+        const scanMinX = Math.max(0, Math.min(this._ownerMinX[ownerId], this._trailMinX[ownerId]));
+        const scanMaxX = Math.min(s - 1, Math.max(this._ownerMaxX[ownerId], this._trailMaxX[ownerId]));
+        const scanMinZ = Math.max(0, Math.min(this._ownerMinZ[ownerId], this._trailMinZ[ownerId]));
+        const scanMaxZ = Math.min(s - 1, Math.max(this._ownerMaxZ[ownerId], this._trailMaxZ[ownerId]));
+
+        for (let gz = scanMinZ; gz <= scanMaxZ; gz++) {
             const row = gz * s;
-            for (let gx = 0; gx < s; gx++) {
+            for (let gx = scanMinX; gx <= scanMaxX; gx++) {
                 const idx = row + gx;
                 if (trail[idx] === ownerId) {
                     trail[idx] = CELL_EMPTY;
@@ -276,6 +458,10 @@ export class TerritoryGrid {
                         trailConverted++;
                         sumGx += gx;
                         sumGz += gz;
+                        if (gx < gainMinX) gainMinX = gx;
+                        if (gx > gainMaxX) gainMaxX = gx;
+                        if (gz < gainMinZ) gainMinZ = gz;
+                        if (gz > gainMaxZ) gainMaxZ = gz;
                     }
                 }
                 if (owner[idx] === ownerId) {
@@ -287,7 +473,17 @@ export class TerritoryGrid {
             }
         }
 
+        // Trail cells for ownerId are now completely cleared
+        this._trailMinX[ownerId] = s;
+        this._trailMaxX[ownerId] = -1;
+        this._trailMinZ[ownerId] = s;
+        this._trailMaxZ[ownerId] = -1;
+
         if (minX > maxX || minZ > maxZ) {
+            this._ownerMinX[ownerId] = s;
+            this._ownerMaxX[ownerId] = -1;
+            this._ownerMinZ[ownerId] = s;
+            this._ownerMaxZ[ownerId] = -1;
             return {
                 trailCellsConverted: 0,
                 interiorCellsCaptured: 0,
@@ -382,13 +578,23 @@ export class TerritoryGrid {
                     interiorCaptured++;
                     sumGx += gx;
                     sumGz += gz;
+                    if (gx < gainMinX) gainMinX = gx;
+                    if (gx > gainMaxX) gainMaxX = gx;
+                    if (gz < gainMinZ) gainMinZ = gz;
+                    if (gz > gainMaxZ) gainMaxZ = gz;
                 }
             }
         }
 
+        // Tighten ownerId's tracked bounding box to its exact current silhouette
+        this._ownerMinX[ownerId] = minX;
+        this._ownerMaxX[ownerId] = maxX;
+        this._ownerMinZ[ownerId] = minZ;
+        this._ownerMaxZ[ownerId] = maxZ;
+
         const totalGained = trailConverted + interiorCaptured;
         if (totalGained > 0) {
-            this.dirty = true;
+            this.markDirtyRect(gainMinX, gainMaxX, gainMinZ, gainMaxZ);
         }
 
         const stolenFromIds: number[] = [];

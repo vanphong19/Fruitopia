@@ -39,6 +39,8 @@ export class InputController {
 
     private readonly _pressedKeys: Set<KeyCode> = new Set();
     private readonly _canvasTransform: UITransform;
+    private readonly _tmpTouchPos: Vec3 = new Vec3();
+    private readonly _tmpLocalOut: Vec3 = new Vec3();
     private _activeTouchId: number | null = null;
     private _dragAngle: number | null = null;
     private _enabledForGameplay: boolean = false;
@@ -140,7 +142,8 @@ export class InputController {
     }
 
     private _toCanvasLocal(uiPos: Vec2): Vec3 {
-        return this._canvasTransform.convertToNodeSpaceAR(new Vec3(uiPos.x, uiPos.y, 0));
+        this._tmpTouchPos.set(uiPos.x, uiPos.y, 0);
+        return this._canvasTransform.convertToNodeSpaceAR(this._tmpTouchPos, this._tmpLocalOut);
     }
 
     private _onTouchStart(evt: EventTouch): void {

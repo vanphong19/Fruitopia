@@ -93,10 +93,16 @@ export class GameSimulation {
     public player: ContestantState | null = null;
     public elapsedPlaySec: number = 0;
     public endReason: string = '';
+    public stateVersion: number = 0;
 
     private readonly _rng: RandomSource;
     private readonly _pendingEvents: SimEvent[] = [];
     private readonly _tempEntered: number[] = [];
+    private readonly _leaderboardScratch: ContestantState[] = [];
+    private _cachedLeaderboard: LeaderboardEntry[] = [];
+    private _cachedLeaderboardVersion: number = -1;
+    private _cachedLeaderboardLimit: number = -1;
+    private _cachedLeaderId: number | null = null;
     private _availableThemes: FruitTheme[] = FRUIT_THEMES.slice();
     private _lastRandomPlayerFruitId: string | null = null;
 
@@ -143,8 +149,12 @@ export class GameSimulation {
         return copy;
     }
 
-    public getLeaderboard(limit: number = 5): LeaderboardEntry[] {
-        const active: ContestantState[] = [];
+    public getLeaderboard(limit: number = 5): readonly LeaderboardEntry[] {
+        if (this._cachedLeaderboardVersion === this.stateVersion && this._cachedLeaderboardLimit === limit) {
+            return this._cachedLeaderboard;
+        }
+        const active = this._leaderboardScratch;
+        active.length = 0;
         for (let i = 0; i < this.contestants.length; i++) {
             const c = this.contestants[i];
             if (c.alive) active.push(c);
@@ -162,18 +172,14 @@ export class GameSimulation {
                 hexCss: c.theme.hexCss,
             });
         }
+        this._cachedLeaderboard = out;
+        this._cachedLeaderboardVersion = this.stateVersion;
+        this._cachedLeaderboardLimit = limit;
         return out;
     }
 
     public getLeaderId(): number | null {
-        let best: ContestantState | null = null;
-        for (let i = 0; i < this.contestants.length; i++) {
-            const c = this.contestants[i];
-            if (c.alive && (!best || c.territoryCells > best.territoryCells)) {
-                best = c;
-            }
-        }
-        return best ? best.id : null;
+        return this._cachedLeaderId;
     }
 
     public step(rawDt: number): void {
@@ -267,8 +273,9 @@ export class GameSimulation {
                     }
                 }
 
-                // Self-trail check (respecting recent trailing grace cells)
+                // Self-trail check (disabled when LETHAL_SELF_TRAIL=false so crossing your own tail is safe)
                 if (
+                    this.config.LETHAL_SELF_TRAIL &&
                     CombatResolver.isSelfTrailHit(
                         idx,
                         this.grid.trailGrid[idx],
@@ -508,6 +515,8 @@ export class GameSimulation {
         this.grid.reset();
         this.contestants = [];
         this._pendingEvents.length = 0;
+        this._cachedLeaderId = null;
+        this.stateVersion++;
 
         const pool = this._availableThemes.length > 0 ? this._availableThemes : FRUIT_THEMES;
         let nextId = 1;
@@ -663,6 +672,7 @@ export class GameSimulation {
     }
 
     private _syncAllCounts(): void {
+        let best: ContestantState | null = null;
         for (let i = 0; i < this.contestants.length; i++) {
             const c = this.contestants[i];
             c.territoryCells = this.grid.getOwnerCellCount(c.id);
@@ -670,7 +680,12 @@ export class GameSimulation {
             if (c.territoryPercent > c.peakPercent) {
                 c.peakPercent = c.territoryPercent;
             }
+            if (c.alive && (!best || c.territoryCells > best.territoryCells)) {
+                best = c;
+            }
         }
+        this._cachedLeaderId = best ? best.id : null;
+        this.stateVersion++;
     }
 
     private _findById(id: number): ContestantState | null {

@@ -23,6 +23,10 @@ export interface BotMemory {
     decisionTimer: number;
     maxTrailBudget: number;
     arcRate: number;
+    returnTargetX: number;
+    returnTargetZ: number;
+    returnSearchTimer: number;
+    hasReturnTarget: boolean;
 }
 
 export function createBotMemory(rng: RandomSource): BotMemory {
@@ -32,6 +36,10 @@ export function createBotMemory(rng: RandomSource): BotMemory {
         decisionTimer: 0.6 + rng.next() * 0.9,
         maxTrailBudget: 18 + Math.floor(rng.next() * 24),
         arcRate: 0.75 + rng.next() * 0.55,
+        returnTargetX: 0,
+        returnTargetZ: 0,
+        returnSearchTimer: 0,
+        hasReturnTarget: false,
     };
 }
 
@@ -49,6 +57,9 @@ export class BotBrain {
         rng: RandomSource
     ): number {
         mem.decisionTimer -= dt;
+        if (mem.returnSearchTimer > 0) {
+            mem.returnSearchTimer -= dt;
+        }
 
         // 1. High-priority circular arena boundary avoidance
         const distCenter = Math.hypot(bot.x, bot.z);
@@ -79,6 +90,7 @@ export class BotBrain {
             mem.state = 'RETURN';
         } else if (!bot.outside) {
             mem.state = 'EXPAND';
+            mem.hasReturnTarget = false;
             if (mem.decisionTimer <= 0) {
                 mem.turnDir = rng.next() < 0.5 ? 1 : -1;
                 mem.maxTrailBudget = 16 + Math.floor(rng.next() * 26);
@@ -111,16 +123,24 @@ export class BotBrain {
 
         if (huntTarget) {
             mem.state = 'HUNT';
+            mem.hasReturnTarget = false;
             targetAngle = Math.atan2(huntTarget.z - bot.z, huntTarget.x - bot.x);
         } else if (mem.state === 'RETURN') {
-            const coord = grid.worldToGrid(bot.x, bot.z);
-            const nearest = grid.findNearestOwnedCell(bot.id, coord.gx, coord.gz, 36);
-            if (nearest) {
-                const w = grid.gridToWorld(nearest.gx, nearest.gz);
-                targetAngle = Math.atan2(w.wz - bot.z, w.wx - bot.x);
-            } else {
-                targetAngle = Math.atan2(bot.homeZ - bot.z, bot.homeX - bot.x);
+            if (!mem.hasReturnTarget || mem.returnSearchTimer <= 0) {
+                const coord = grid.worldToGrid(bot.x, bot.z);
+                const nearest = grid.findNearestOwnedCell(bot.id, coord.gx, coord.gz, 36);
+                if (nearest) {
+                    const w = grid.gridToWorld(nearest.gx, nearest.gz);
+                    mem.returnTargetX = w.wx;
+                    mem.returnTargetZ = w.wz;
+                } else {
+                    mem.returnTargetX = bot.homeX;
+                    mem.returnTargetZ = bot.homeZ;
+                }
+                mem.hasReturnTarget = true;
+                mem.returnSearchTimer = 0.22;
             }
+            targetAngle = Math.atan2(mem.returnTargetZ - bot.z, mem.returnTargetX - bot.x);
         } else {
             // EXPAND: smooth looping arc outside base, gentle directional wandering inside base
             if (bot.outside) {
@@ -131,13 +151,15 @@ export class BotBrain {
             }
         }
 
-        // 5. Lookahead self-trail avoidance so bots rarely suicide into their own trail
-        const lookDist = config.CELL_WORLD_SIZE * 3.5;
-        const lx = bot.x + Math.cos(targetAngle) * lookDist;
-        const lz = bot.z + Math.sin(targetAngle) * lookDist;
-        const lCoord = grid.worldToGrid(lx, lz);
-        if (grid.getTrailAt(lCoord.gx, lCoord.gz) === bot.id) {
-            targetAngle = normalizeAngle(targetAngle + mem.turnDir * 1.35);
+        // 5. Lookahead self-trail avoidance (always active when lethal; during EXPAND only when non-lethal so RETURN takes shortest path home)
+        if (config.LETHAL_SELF_TRAIL || mem.state !== 'RETURN') {
+            const lookDist = config.CELL_WORLD_SIZE * 3.5;
+            const lx = bot.x + Math.cos(targetAngle) * lookDist;
+            const lz = bot.z + Math.sin(targetAngle) * lookDist;
+            const lCoord = grid.worldToGrid(lx, lz);
+            if (grid.getTrailAt(lCoord.gx, lCoord.gz) === bot.id) {
+                targetAngle = normalizeAngle(targetAngle + mem.turnDir * 1.35);
+            }
         }
 
         return normalizeAngle(targetAngle);
