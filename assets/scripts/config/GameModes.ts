@@ -50,7 +50,7 @@ export const GAME_MODES: readonly GameModeDef[] = [
         name: 'Team Squads',
         shortName: 'TEAMS',
         badge: '2 SQUADS',
-        description: 'Berry Red vs Citrus Blue — share territory with teammates & dominate!',
+        description: 'Berry Squad vs Ocean Squad — share territory with teammates & dominate!',
         accentHex: '#EC4899',
         defaultShape: 'circle',
         usesIslandSelector: false,

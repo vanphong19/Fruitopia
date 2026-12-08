@@ -11,7 +11,7 @@ import { CombatResolver } from './CombatResolver';
 import { DefaultRandom, moveTowardAngle, normalizeAngle, RandomSource, shortestAngleDelta } from './MathUtils';
 import { CELL_OUTSIDE, TerritoryGrid } from './TerritoryGrid';
 
-export type MatchPhase = 'MENU_ATTRACT' | 'PLAYING' | 'GAME_OVER' | 'VICTORY';
+export type MatchPhase = 'MENU_ATTRACT' | 'PLAYING' | 'REVIVE_OFFER' | 'GAME_OVER' | 'VICTORY';
 export type OrbType = 'speed' | 'shield' | 'freeze' | 'coin';
 export type ActiveSkillOrb = 'speed' | 'shield' | 'freeze';
 
@@ -128,9 +128,26 @@ export type SimEvent =
       }
     | { type: 'WALL_BOOST_ENTER'; contestantId: number; isPlayer: boolean; x: number; z: number }
     | { type: 'ORB_PICKUP'; contestantId: number; isPlayer: boolean; orbType: OrbType; x: number; z: number; coins: number }
-    | { type: 'ORB_ACTIVATE'; contestantId: number; isPlayer: boolean; orbType: ActiveSkillOrb; x: number; z: number }
+    | {
+          type: 'ORB_ACTIVATE';
+          contestantId: number;
+          isPlayer: boolean;
+          orbType: ActiveSkillOrb;
+          x: number;
+          z: number;
+          affectedCount: number;
+      }
+    | { type: 'ORB_NO_TARGET'; contestantId: number; isPlayer: boolean; orbType: ActiveSkillOrb; x: number; z: number }
     | { type: 'SHIELD_BLOCK'; contestantId: number; isPlayer: boolean; attackerName: string; x: number; z: number }
     | { type: 'MILESTONE'; milestone: MilestoneDef }
+    | {
+          type: 'REVIVE_OFFER';
+          reason: string;
+          peakPercent: number;
+          territoryPercent: number;
+          kills: number;
+      }
+    | { type: 'REVIVED'; x: number; z: number; shieldTimer: number }
     | {
           type: 'GAME_OVER';
           reason: string;
@@ -205,6 +222,7 @@ export class GameSimulation {
     public matchBonusCoins: number = 0;
     public matchBonusGems: number = 0;
     public reachedMilestoneMask: number = 0;
+    public hasRevivedThisMatch: boolean = false;
 
     private readonly _rng: RandomSource;
     private readonly _pendingEvents: SimEvent[] = [];
@@ -218,6 +236,9 @@ export class GameSimulation {
     private _lastRandomPlayerFruitId: string | null = null;
     private _orbSpawnTimer: number = 2.0;
     private _nextOrbId: number = 1;
+    private _allowReviveOffer: boolean = false;
+    private _pendingElimKillerId: number | null = null;
+    private _pendingElimReason: string = '';
 
     constructor(config: IGameConfig = GameConfig, rng: RandomSource = new DefaultRandom()) {
         this.config = config;
@@ -250,12 +271,164 @@ export class GameSimulation {
     public startMatch(
         selectedFruitId: string = RANDOM_FRUIT_ID,
         playerName: string = 'You',
-        unlockedPool?: readonly string[]
+        unlockedPool?: readonly string[],
+        options?: { allowReviveOffer?: boolean }
     ): void {
         this.phase = 'PLAYING';
         this.elapsedPlaySec = 0;
         this.endReason = '';
+        this.hasRevivedThisMatch = false;
+        this._allowReviveOffer = Boolean(options?.allowReviveOffer);
+        this._pendingElimKillerId = null;
+        this._pendingElimReason = '';
         this._setupMatch(true, selectedFruitId, playerName, unlockedPool);
+    }
+
+    public setAllowReviveOffer(allow: boolean): void {
+        this._allowReviveOffer = allow;
+    }
+
+    public canRevivePlayer(): boolean {
+        return this.phase === 'REVIVE_OFFER' && !this.hasRevivedThisMatch && this.player !== null;
+    }
+
+    public revivePlayer(): boolean {
+        if (!this.canRevivePlayer()) return false;
+        const p = this.player!;
+
+        let spawnCoord: { gx: number; gz: number } | null = null;
+        if (this.grid.getOwnerCellCount(p.territoryOwnerId) >= 16) {
+            spawnCoord = this._findSafeOwnedCell(p.territoryOwnerId, p.id);
+        }
+        let needFreshBase = false;
+        if (!spawnCoord) {
+            spawnCoord = this._findSafeSpawnCoord(p.id);
+            needFreshBase = true;
+        }
+
+        const world = this.grid.gridToWorld(spawnCoord.gx, spawnCoord.gz);
+        p.x = world.wx;
+        p.z = world.wz;
+        p.prevX = world.wx;
+        p.prevZ = world.wz;
+        p.homeX = world.wx;
+        p.homeZ = world.wz;
+        p.prevGx = spawnCoord.gx;
+        p.prevGz = spawnCoord.gz;
+
+        const inwardAngle = Math.hypot(p.x, p.z) > 0.5 ? Math.atan2(-p.z, -p.x) : -Math.PI * 0.5;
+        p.angle = normalizeAngle(inwardAngle);
+        p.prevAngle = p.angle;
+        p.targetAngle = p.angle;
+        p.angularVelocity = 0;
+
+        // Reset all transient state cleanly; preserve kills, peakPercent, orbsUsed, storedOrb & milestones
+        p.alive = true;
+        p.outside = false;
+        p.wallBoosting = false;
+        p.speedMultiplier = 1.0;
+        p.speedOrbTimer = 0;
+        p.freezeTimer = 0;
+        p.shieldTimer = 2.5;
+        p.shieldGraceTimer = 1.5;
+        p.trailPoints.length = 0;
+        p.trailCells.length = 0;
+        this.grid.clearTrail(p.id);
+
+        if (needFreshBase) {
+            this.grid.stampCircle(spawnCoord.gx, spawnCoord.gz, this.config.START_BASE_RADIUS_CELLS, p.territoryOwnerId);
+        }
+
+        this.hasRevivedThisMatch = true;
+        this._pendingElimKillerId = null;
+        this._pendingElimReason = '';
+        this.endReason = '';
+        this.phase = 'PLAYING';
+        this._syncAllCounts();
+
+        this._pendingEvents.push({
+            type: 'SPAWN',
+            contestantId: p.id,
+            x: p.x,
+            z: p.z,
+            theme: p.territoryTheme,
+        });
+        this._pendingEvents.push({
+            type: 'REVIVED',
+            x: p.x,
+            z: p.z,
+            shieldTimer: p.shieldTimer,
+        });
+        return true;
+    }
+
+    public declineRevive(): boolean {
+        if (this.phase !== 'REVIVE_OFFER' || !this.player) return false;
+        const p = this.player;
+        const killer = this._pendingElimKillerId !== null ? this._findById(this._pendingElimKillerId) : null;
+        const reason = this._pendingElimReason || this.endReason || 'Eliminated!';
+
+        p.storedOrb = null;
+        p.speedOrbTimer = 0;
+        p.shieldTimer = 0;
+        p.shieldGraceTimer = 0;
+        p.freezeTimer = 0;
+
+        let stolenPercent = 0;
+        let stolenCentroidX = p.x;
+        let stolenCentroidZ = p.z;
+
+        if (this.config.TEAM_COUNT > 0) {
+            this.grid.clearTrail(p.id);
+        } else if (killer && killer.alive && killer.id !== p.id) {
+            const transfer = this.grid.transferOwner(p.id, killer.territoryOwnerId);
+            stolenPercent = transfer.deltaPercent;
+            if (transfer.transferredCells > 0) {
+                stolenCentroidX = transfer.centroidX;
+                stolenCentroidZ = transfer.centroidZ;
+            }
+        } else {
+            this.grid.clearOwner(p.id);
+        }
+
+        if (killer && killer.id !== p.id) {
+            killer.kills++;
+        }
+
+        this._pendingElimKillerId = null;
+        this._pendingElimReason = '';
+        this.phase = 'GAME_OVER';
+        this.endReason = reason;
+        this._syncAllCounts();
+
+        this._pendingEvents.push({
+            type: 'ELIMINATED',
+            victimId: p.id,
+            victimName: p.name,
+            victimIsPlayer: true,
+            killerId: killer ? killer.id : null,
+            killerName: killer ? killer.name : null,
+            killerIsPlayer: false,
+            reason,
+            x: p.x,
+            z: p.z,
+            victimTheme: p.territoryTheme,
+            killerTheme: killer ? killer.territoryTheme : null,
+            stolenPercent,
+            stolenCentroidX,
+            stolenCentroidZ,
+        });
+        this._pendingEvents.push({
+            type: 'GAME_OVER',
+            reason,
+            peakPercent: p.peakPercent,
+            kills: p.kills,
+            orbsUsed: p.orbsUsed,
+            bonusCoins: this.matchBonusCoins,
+            bonusGems: this.matchBonusGems,
+            survivedSec: this.elapsedPlaySec,
+        });
+        return true;
     }
 
     public setPlayerTargetAngle(targetAngle: number): void {
@@ -272,15 +445,11 @@ export class GameSimulation {
     public activateContestantOrb(c: ContestantState): boolean {
         if (!c.alive || !c.storedOrb) return false;
         const orbType = c.storedOrb;
-        c.storedOrb = null;
-        c.orbsUsed++;
+        let affectedCount = 1;
 
-        if (orbType === 'speed') {
-            c.speedOrbTimer = 4.5;
-        } else if (orbType === 'shield') {
-            c.shieldTimer = 5.0;
-        } else if (orbType === 'freeze') {
+        if (orbType === 'freeze') {
             const freezeRadiusSq = (this.config.CELL_WORLD_SIZE * 56) ** 2;
+            const targets: ContestantState[] = [];
             for (let i = 0; i < this.contestants.length; i++) {
                 const other = this.contestants[i];
                 if (!other.alive || other.id === c.id) continue;
@@ -288,11 +457,33 @@ export class GameSimulation {
                 const dx = other.x - c.x;
                 const dz = other.z - c.z;
                 if (dx * dx + dz * dz <= freezeRadiusSq) {
-                    other.freezeTimer = Math.max(other.freezeTimer, 4.0);
+                    targets.push(other);
                 }
             }
+            // Freeze Orb ONLY affects rivals in valid range; if none exist, do NOT consume the orb!
+            if (targets.length === 0) {
+                this._pendingEvents.push({
+                    type: 'ORB_NO_TARGET',
+                    contestantId: c.id,
+                    isPlayer: !c.isBot,
+                    orbType,
+                    x: c.x,
+                    z: c.z,
+                });
+                return false;
+            }
+            for (let i = 0; i < targets.length; i++) {
+                targets[i].freezeTimer = Math.max(targets[i].freezeTimer, 4.0);
+            }
+            affectedCount = targets.length;
+        } else if (orbType === 'speed') {
+            c.speedOrbTimer = 4.5;
+        } else if (orbType === 'shield') {
+            c.shieldTimer = 5.0;
         }
 
+        c.storedOrb = null;
+        c.orbsUsed++;
         this.stateVersion++;
         this._pendingEvents.push({
             type: 'ORB_ACTIVATE',
@@ -301,6 +492,7 @@ export class GameSimulation {
             orbType,
             x: c.x,
             z: c.z,
+            affectedCount,
         });
         return true;
     }
@@ -412,7 +604,12 @@ export class GameSimulation {
         return this._cachedLeaderId;
     }
 
+    private _isStepHalted(): boolean {
+        return this.phase === 'REVIVE_OFFER' || this.phase === 'VICTORY';
+    }
+
     public step(rawDt: number): void {
+        if (this.phase === 'REVIVE_OFFER') return;
         const dt = Math.min(0.05, Math.max(0, rawDt));
         if (dt <= 0) return;
 
@@ -521,12 +718,17 @@ export class GameSimulation {
                 }
             }
 
-            const coord = this.grid.worldToGrid(c.x, c.z);
+            let coord = this.grid.worldToGrid(c.x, c.z);
             if (!this.grid.isPlayableCell(coord.gx, coord.gz)) {
                 const inward = this.grid.getInwardDirection(c.prevGx, c.prevGz);
                 c.x = c.prevX + inward.nx * this.config.CELL_WORLD_SIZE * 0.7;
                 c.z = c.prevZ + inward.nz * this.config.CELL_WORLD_SIZE * 0.7;
-                continue;
+                coord = this.grid.worldToGrid(c.x, c.z);
+                if (!this.grid.isPlayableCell(coord.gx, coord.gz)) {
+                    c.x = c.prevX;
+                    c.z = c.prevZ;
+                    coord = { gx: c.prevGx, gz: c.prevGz };
+                }
             }
 
             // Step through every 4-connected cell traversed since last tick
@@ -601,7 +803,11 @@ export class GameSimulation {
                 }
             }
 
-            if (diedThisTick) continue;
+            if (diedThisTick) {
+                if (this._isStepHalted()) return;
+                continue;
+            }
+            if (this._isStepHalted()) return;
 
             // Append smooth polyline point for 3D ribbon rendering
             if (c.outside) {
@@ -618,7 +824,9 @@ export class GameSimulation {
             }
         }
 
-        // 2. Head-on body collision resolution
+        if (this._isStepHalted()) return;
+
+        // 2. Head-on body collision resolution (respects safe home turf, shield grace & shield consumption)
         for (let i = 0; i < this.contestants.length; i++) {
             const a = this.contestants[i];
             if (!a.alive) continue;
@@ -626,12 +834,35 @@ export class GameSimulation {
                 const b = this.contestants[j];
                 if (!b.alive) continue;
                 const outcome = CombatResolver.resolveHeadOn(a, b, this.config);
-                if (outcome) {
-                    const loser = outcome.loserId === a.id ? a : b;
-                    const winner = outcome.winnerId === a.id ? a : b;
-                    this.eliminateContestant(loser, winner, outcome.reason);
-                    if (!a.alive) break;
+                if (!outcome) continue;
+
+                if (outcome.kind === 'shield_block') {
+                    for (let bi = 0; bi < outcome.blockedIds.length; bi++) {
+                        const blocked = outcome.blockedIds[bi] === a.id ? a : b;
+                        const other = blocked.id === a.id ? b : a;
+                        blocked.shieldTimer = 0;
+                        blocked.shieldGraceTimer = 1.0;
+                        this._pendingEvents.push({
+                            type: 'SHIELD_BLOCK',
+                            contestantId: blocked.id,
+                            isPlayer: !blocked.isBot,
+                            attackerName: other.name,
+                            x: blocked.x,
+                            z: blocked.z,
+                        });
+                    }
+                    continue;
                 }
+
+                const loser = outcome.loserId === a.id ? a : b;
+                const winner = outcome.winnerId === a.id ? a : b;
+                if (outcome.consumeWinnerShield) {
+                    winner.shieldTimer = 0;
+                    winner.shieldGraceTimer = 0.8;
+                }
+                this.eliminateContestant(loser, winner, outcome.reason);
+                if (this._isStepHalted()) return;
+                if (!a.alive) break;
             }
         }
     }
@@ -644,51 +875,9 @@ export class GameSimulation {
             spawnGx = forcedCoord.gx;
             spawnGz = forcedCoord.gz;
         } else {
-            const safeDistSq = (this.config.CELL_WORLD_SIZE * 22) ** 2;
-            const maxSpawnR = this.config.ARENA_RADIUS_CELLS - this.config.START_BASE_RADIUS_CELLS - 5;
-
-            for (let attempt = 0; attempt < 96; attempt++) {
-                const r = (0.12 + this._rng.next() * 0.74) * maxSpawnR;
-                const theta = this._rng.next() * Math.PI * 2;
-                const gx = Math.floor(this.grid.centerCell + Math.cos(theta) * r);
-                const gz = Math.floor(this.grid.centerCell + Math.sin(theta) * r);
-                if (this.grid.getWallDistanceCells(gx, gz) < Math.min(10, this.config.START_BASE_RADIUS_CELLS)) {
-                    continue;
-                }
-                const w = this.grid.gridToWorld(gx, gz);
-
-                let safe = true;
-                for (let i = 0; i < this.contestants.length; i++) {
-                    const other = this.contestants[i];
-                    if (other.alive && other.id !== c.id) {
-                        const d2 = (other.x - w.wx) ** 2 + (other.z - w.wz) ** 2;
-                        if (d2 < safeDistSq) {
-                            safe = false;
-                            break;
-                        }
-                    }
-                }
-                if (safe) {
-                    const checkR = this.config.START_BASE_RADIUS_CELLS + 2;
-                    for (let dz = -checkR; dz <= checkR && safe; dz += 3) {
-                        for (let dx = -checkR; dx <= checkR; dx += 3) {
-                            if (!this.grid.isPlayableCell(gx + dx, gz + dz)) {
-                                safe = false;
-                                break;
-                            }
-                            if (this.grid.getTrailAt(gx + dx, gz + dz) !== 0) {
-                                safe = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (safe) {
-                    spawnGx = gx;
-                    spawnGz = gz;
-                    break;
-                }
-            }
+            const picked = this._findSafeSpawnCoord(c.id);
+            spawnGx = picked.gx;
+            spawnGz = picked.gz;
         }
 
         const world = this.grid.gridToWorld(spawnGx, spawnGz);
@@ -735,6 +924,32 @@ export class GameSimulation {
 
     public eliminateContestant(victim: ContestantState, killer: ContestantState | null, reason: string): void {
         if (!victim.alive) return;
+        if (!victim.isBot && this.phase !== 'PLAYING') return;
+
+        // First death with Revive enabled: hold player territory & pause in REVIVE_OFFER until player decides!
+        if (!victim.isBot && this.phase === 'PLAYING' && !this.hasRevivedThisMatch && this._allowReviveOffer) {
+            victim.alive = false;
+            victim.outside = false;
+            victim.wallBoosting = false;
+            victim.trailPoints.length = 0;
+            victim.trailCells.length = 0;
+            this.grid.clearTrail(victim.id);
+
+            this._pendingElimKillerId = killer && killer.id !== victim.id ? killer.id : null;
+            this._pendingElimReason = reason;
+            this.phase = 'REVIVE_OFFER';
+            this.endReason = reason;
+            this.stateVersion++;
+
+            this._pendingEvents.push({
+                type: 'REVIVE_OFFER',
+                reason,
+                peakPercent: victim.peakPercent,
+                territoryPercent: victim.territoryPercent,
+                kills: victim.kills,
+            });
+            return;
+        }
 
         victim.alive = false;
         victim.outside = false;
@@ -840,9 +1055,16 @@ export class GameSimulation {
             }
         }
 
-        // Check in-match Milestones & Victory condition for player
+        // Check in-match Milestones & Victory condition for player (including teammate captures in Teams mode!)
         if (!c.isBot) {
             this._checkPlayerMilestonesAndVictory(c);
+        } else if (
+            this.config.TEAM_COUNT > 0 &&
+            this.player &&
+            this.player.alive &&
+            c.territoryOwnerId === this.player.territoryOwnerId
+        ) {
+            this._checkPlayerMilestonesAndVictory(this.player);
         }
     }
 
@@ -932,6 +1154,8 @@ export class GameSimulation {
         for (let i = 0; i < this.orbs.length; i++) {
             const o = this.orbs[i];
             if (!o.active) continue;
+            // Never silently overwrite an already held skill orb; coin orbs can always be picked up
+            if (o.type !== 'coin' && c.storedOrb !== null) continue;
             const dx = o.x - c.x;
             const dz = o.z - c.z;
             if (dx * dx + dz * dz <= rSq) {
@@ -942,7 +1166,6 @@ export class GameSimulation {
                     if (!c.isBot) {
                         this.matchBonusCoins += coins;
                     }
-                    c.orbsUsed++;
                 } else {
                     c.storedOrb = o.type;
                 }
@@ -958,6 +1181,113 @@ export class GameSimulation {
                 });
             }
         }
+    }
+
+    private _findSafeSpawnCoord(ignoreId: number): { gx: number; gz: number } {
+        const safeDistSq = (this.config.CELL_WORLD_SIZE * 22) ** 2;
+        const maxSpawnR = Math.max(8, this.config.ARENA_RADIUS_CELLS - this.config.START_BASE_RADIUS_CELLS - 5);
+        const minWallDist = Math.min(10, this.config.START_BASE_RADIUS_CELLS);
+        const playerOwnerId = this.player ? this.player.territoryOwnerId : -1;
+
+        let bestGx = this.grid.centerCell;
+        let bestGz = this.grid.centerCell;
+        let bestScore = Number.NEGATIVE_INFINITY;
+
+        for (let attempt = 0; attempt < 96; attempt++) {
+            const r = (0.12 + this._rng.next() * 0.78) * maxSpawnR;
+            const theta = this._rng.next() * Math.PI * 2;
+            const gx = Math.floor(this.grid.centerCell + Math.cos(theta) * r);
+            const gz = Math.floor(this.grid.centerCell + Math.sin(theta) * r);
+            const wd = this.grid.getWallDistanceCells(gx, gz);
+            if (wd < 4) continue;
+
+            const w = this.grid.gridToWorld(gx, gz);
+            let minDistSq = Number.POSITIVE_INFINITY;
+            for (let i = 0; i < this.contestants.length; i++) {
+                const other = this.contestants[i];
+                if (other.alive && other.id !== ignoreId) {
+                    const d2 = (other.x - w.wx) ** 2 + (other.z - w.wz) ** 2;
+                    if (d2 < minDistSq) minDistSq = d2;
+                }
+            }
+
+            let hasTrail = false;
+            let allPlayable = true;
+            const checkR = Math.min(this.config.START_BASE_RADIUS_CELLS + 2, wd);
+            for (let dz = -checkR; dz <= checkR && !hasTrail; dz += 3) {
+                for (let dx = -checkR; dx <= checkR; dx += 3) {
+                    if (!this.grid.isPlayableCell(gx + dx, gz + dz)) {
+                        allPlayable = false;
+                    }
+                    if (this.grid.getTrailAt(gx + dx, gz + dz) !== 0) {
+                        hasTrail = true;
+                        break;
+                    }
+                }
+            }
+
+            if (wd >= minWallDist && minDistSq >= safeDistSq && allPlayable && !hasTrail) {
+                return { gx, gz };
+            }
+
+            // Rank fallback candidates so crowded arenas NEVER blindly dump bots on top of the player at center
+            const ownerAt = this.grid.getOwnerAt(gx, gz);
+            let score = Math.min(minDistSq, safeDistSq * 2);
+            if (hasTrail) score -= 5000;
+            if (!allPlayable) score -= 2000;
+            if (playerOwnerId > 0 && ownerAt === playerOwnerId) score -= 1200;
+            if (ownerAt === 0) score += 200;
+            if (score > bestScore) {
+                bestScore = score;
+                bestGx = gx;
+                bestGz = gz;
+            }
+        }
+
+        return { gx: bestGx, gz: bestGz };
+    }
+
+    private _findSafeOwnedCell(ownerId: number, ignoreId: number): { gx: number; gz: number } | null {
+        const s = this.grid.size;
+        const owner = this.grid.ownerGrid;
+        let bestGx = -1;
+        let bestGz = -1;
+        let bestScore = Number.NEGATIVE_INFINITY;
+
+        // Stride-3 scan over grid (fast ~11k checks max, zero allocation)
+        for (let gz = 2; gz < s - 2; gz += 3) {
+            const row = gz * s;
+            for (let gx = 2; gx < s - 2; gx += 3) {
+                if (owner[row + gx] !== ownerId) continue;
+                const wd = this.grid.getWallDistanceCells(gx, gz);
+                if (wd < 3) continue;
+
+                const w = this.grid.gridToWorld(gx, gz);
+                let minHostileSq = Number.POSITIVE_INFINITY;
+                for (let i = 0; i < this.contestants.length; i++) {
+                    const other = this.contestants[i];
+                    if (!other.alive || other.id === ignoreId) continue;
+                    if (this.config.TEAM_COUNT > 0 && other.territoryOwnerId === ownerId) continue;
+                    const d2 = (other.x - w.wx) ** 2 + (other.z - w.wz) ** 2;
+                    if (d2 < minHostileSq) minHostileSq = d2;
+                }
+                const interiorBonus =
+                    owner[row + gx - 1] === ownerId &&
+                    owner[row + gx + 1] === ownerId &&
+                    owner[row - s + gx] === ownerId &&
+                    owner[row + s + gx] === ownerId
+                        ? 25
+                        : 0;
+                const score = Math.min(minHostileSq, 900) + interiorBonus + Math.min(wd, 12);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestGx = gx;
+                    bestGz = gz;
+                }
+            }
+        }
+
+        return bestGx >= 0 ? { gx: bestGx, gz: bestGz } : null;
     }
 
     private _setupMatch(

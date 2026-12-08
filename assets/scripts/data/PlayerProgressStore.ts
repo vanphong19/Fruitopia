@@ -57,6 +57,12 @@ export interface PersistedProfile {
 }
 
 export const START_BIGGER_COIN_COST = 50;
+export const REVIVE_GEM_COST = 3;
+
+const VALID_MODES: readonly GameModeId[] = ['classic', 'small_map', 'fast_speed', 'teams', 'islands'];
+const VALID_ISLANDS: readonly ArenaShapeId[] = ['circle', 'starfruit', 'crescent', 'twin_lagoon'];
+const VALID_CONTROLS: readonly ControlStyle[] = ['floating', 'fixed'];
+const VALID_QUALITIES: readonly GraphicsQuality[] = ['high', 'balanced', 'lite'];
 
 export const FRUIT_UNLOCK_RULES: readonly FruitUnlockRule[] = [
     { fruitId: 'strawberry', coinPrice: 0, questLabel: 'Starter Hero', target: 0, metric: 'starter' },
@@ -77,6 +83,7 @@ const LEGACY_BEST_KEY = 'fruit_io_best_percent_v1';
 export interface StorageBackend {
     getItem(key: string): string | null;
     setItem(key: string, value: string): void;
+    removeItem?(key: string): void;
 }
 
 function getDefaultStorage(): StorageBackend | null {
@@ -104,6 +111,7 @@ export function getQualityTextureRes(quality: GraphicsQuality): number {
 export class PlayerProgressStore {
     private readonly _storage: StorageBackend | null;
     private _profile: PersistedProfile;
+    private readonly _settledMatches: Map<string, MatchRewardSummary> = new Map();
 
     constructor(storage?: StorageBackend | null) {
         this._storage = storage !== undefined ? storage : getDefaultStorage();
@@ -216,6 +224,12 @@ export class PlayerProgressStore {
         };
     }
 
+    public getHeroGemPrice(fruitId: string): number {
+        const rule = this.getUnlockRule(fruitId);
+        if (!rule || rule.coinPrice <= 0) return 0;
+        return Math.max(2, Math.ceil(rule.coinPrice / 50));
+    }
+
     public unlockFruitWithCoins(fruitId: string): boolean {
         if (this.isFruitUnlocked(fruitId)) return true;
         const rule = this.getUnlockRule(fruitId);
@@ -228,10 +242,31 @@ export class PlayerProgressStore {
         return true;
     }
 
+    public unlockFruitWithGems(fruitId: string): boolean {
+        if (this.isFruitUnlocked(fruitId)) return true;
+        const rule = this.getUnlockRule(fruitId);
+        if (!rule) return true;
+        const gemPrice = this.getHeroGemPrice(fruitId);
+        if (this._profile.gems < gemPrice) return false;
+        this._profile.gems -= gemPrice;
+        this._profile.unlockedFruitIds.push(fruitId);
+        this._profile.selectedFruitId = fruitId;
+        this._save();
+        return true;
+    }
+
     public spendCoins(amount: number): boolean {
         if (amount <= 0) return true;
-        if (this._profile.coins < amount) return false;
-        this._profile.coins -= amount;
+        if (!Number.isFinite(amount) || this._profile.coins < amount) return false;
+        this._profile.coins -= Math.round(amount);
+        this._save();
+        return true;
+    }
+
+    public spendGems(amount: number): boolean {
+        if (amount <= 0) return true;
+        if (!Number.isFinite(amount) || this._profile.gems < amount) return false;
+        this._profile.gems -= Math.round(amount);
         this._save();
         return true;
     }
@@ -240,6 +275,40 @@ export class PlayerProgressStore {
         if (coins > 0) this._profile.coins += Math.round(coins);
         if (gems > 0) this._profile.gems += Math.round(gems);
         this._save();
+    }
+
+    /**
+     * Idempotent match settlement keyed by `matchToken`.
+     * Prevents double-counting gamesPlayed, coins, gems, kills, orbsUsed, and unlock quests
+     * if settlement is triggered more than once for the same match (e.g. revive/lifecycle edge cases).
+     */
+    public settleMatchIdempotent(
+        matchToken: string,
+        input: {
+            modeId: GameModeId;
+            islandId: ArenaShapeId;
+            peakPercent: number;
+            kills: number;
+            orbsUsed: number;
+            isVictory: boolean;
+            bonusCoins?: number;
+            bonusGems?: number;
+        }
+    ): MatchRewardSummary {
+        const existing = this._settledMatches.get(matchToken);
+        if (existing) {
+            return existing;
+        }
+        const summary = this.recordMatchResult(input);
+        this._settledMatches.set(matchToken, summary);
+        // Cap in-memory idempotency cache to last 32 matches
+        if (this._settledMatches.size > 32) {
+            const firstKey = this._settledMatches.keys().next().value;
+            if (firstKey !== undefined) {
+                this._settledMatches.delete(firstKey);
+            }
+        }
+        return summary;
     }
 
     public recordMatchResult(input: {
@@ -313,6 +382,16 @@ export class PlayerProgressStore {
 
     public resetProgress(): void {
         const keepSettings = { ...this._profile.settings };
+        this._settledMatches.clear();
+        try {
+            if (this._storage?.removeItem) {
+                this._storage.removeItem(LEGACY_BEST_KEY);
+            } else {
+                this._storage?.setItem(LEGACY_BEST_KEY, '');
+            }
+        } catch {
+            // ignore
+        }
         this._profile = this._createDefaultProfile();
         this._profile.settings = keepSettings;
         this._save();
@@ -360,27 +439,102 @@ export class PlayerProgressStore {
         try {
             const raw = this._storage?.getItem(STORAGE_KEY);
             if (!raw) return fallback;
-            const parsed = JSON.parse(raw) as Partial<PersistedProfile>;
-            return {
-                ...fallback,
-                ...parsed,
-                unlockedFruitIds: Array.isArray(parsed.unlockedFruitIds)
-                    ? Array.from(new Set(['strawberry', 'orange', 'apple', ...parsed.unlockedFruitIds]))
-                    : fallback.unlockedFruitIds,
-                bestPercentByKey: { ...fallback.bestPercentByKey, ...(parsed.bestPercentByKey ?? {}) },
-                stats: {
-                    ...fallback.stats,
-                    ...(parsed.stats ?? {}),
-                    modesPlayed: Array.isArray(parsed.stats?.modesPlayed) ? parsed.stats.modesPlayed : [],
-                },
-                settings: {
-                    ...fallback.settings,
-                    ...(parsed.settings ?? {}),
-                },
-            };
+            const parsed = JSON.parse(raw) as Partial<PersistedProfile> | null;
+            if (!parsed || typeof parsed !== 'object') return fallback;
+            return this._migrateAndSanitize(parsed, fallback);
         } catch {
             return fallback;
         }
+    }
+
+    private _migrateAndSanitize(parsed: Partial<PersistedProfile>, fallback: PersistedProfile): PersistedProfile {
+        const safeNum = (v: unknown, def: number, min: number = 0): number => {
+            if (typeof v !== 'number' || !Number.isFinite(v)) return def;
+            return v < min ? min : v;
+        };
+
+        const coins = Math.round(safeNum(parsed.coins, fallback.coins, 0));
+        const gems = Math.round(safeNum(parsed.gems, fallback.gems, 0));
+
+        const selectedModeId: GameModeId =
+            typeof parsed.selectedModeId === 'string' && (VALID_MODES as readonly string[]).includes(parsed.selectedModeId)
+                ? (parsed.selectedModeId as GameModeId)
+                : fallback.selectedModeId;
+
+        const selectedIslandId: ArenaShapeId =
+            typeof parsed.selectedIslandId === 'string' &&
+            (VALID_ISLANDS as readonly string[]).includes(parsed.selectedIslandId)
+                ? (parsed.selectedIslandId as ArenaShapeId)
+                : fallback.selectedIslandId;
+
+        const rawUnlocked = Array.isArray(parsed.unlockedFruitIds)
+            ? parsed.unlockedFruitIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            : [];
+        const unlockedFruitIds = Array.from(new Set(['strawberry', 'orange', 'apple', ...rawUnlocked]));
+
+        const selectedFruitId =
+            typeof parsed.selectedFruitId === 'string' &&
+            (parsed.selectedFruitId === RANDOM_FRUIT_ID || unlockedFruitIds.includes(parsed.selectedFruitId))
+                ? parsed.selectedFruitId
+                : RANDOM_FRUIT_ID;
+
+        const bestPercentByKey: Record<string, number> = { ...fallback.bestPercentByKey };
+        if (parsed.bestPercentByKey && typeof parsed.bestPercentByKey === 'object') {
+            const entries = Object.entries(parsed.bestPercentByKey);
+            for (let i = 0; i < entries.length; i++) {
+                const [k, val] = entries[i];
+                if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+                    const clamped = Math.min(100, Number(val.toFixed(1)));
+                    bestPercentByKey[k] = Math.max(bestPercentByKey[k] ?? 0, clamped);
+                }
+            }
+        }
+
+        const pStats: Partial<PlayerStats> = parsed.stats && typeof parsed.stats === 'object' ? parsed.stats : {};
+        const modesPlayed = Array.isArray(pStats.modesPlayed)
+            ? Array.from(new Set(pStats.modesPlayed.filter((m): m is string => typeof m === 'string' && m.length > 0)))
+            : [];
+        const stats: PlayerStats = {
+            gamesPlayed: Math.round(safeNum(pStats.gamesPlayed, fallback.stats.gamesPlayed, 0)),
+            totalKills: Math.round(safeNum(pStats.totalKills, fallback.stats.totalKills, 0)),
+            orbsUsed: Math.round(safeNum(pStats.orbsUsed, fallback.stats.orbsUsed, 0)),
+            maxPercent: Math.min(100, Number(safeNum(pStats.maxPercent, fallback.stats.maxPercent, 0).toFixed(1))),
+            victories: Math.round(safeNum(pStats.victories, fallback.stats.victories, 0)),
+            modesPlayed,
+        };
+        // Ensure legacy v1 best is never lost if higher than stored v2 maxPercent
+        if (fallback.stats.maxPercent > stats.maxPercent) {
+            stats.maxPercent = fallback.stats.maxPercent;
+        }
+
+        const pSet: Partial<PlayerSettings> =
+            parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {};
+        const settings: PlayerSettings = {
+            sfx: typeof pSet.sfx === 'boolean' ? pSet.sfx : fallback.settings.sfx,
+            bgm: typeof pSet.bgm === 'boolean' ? pSet.bgm : fallback.settings.bgm,
+            controlStyle:
+                typeof pSet.controlStyle === 'string' && (VALID_CONTROLS as readonly string[]).includes(pSet.controlStyle)
+                    ? (pSet.controlStyle as ControlStyle)
+                    : fallback.settings.controlStyle,
+            haptics: typeof pSet.haptics === 'boolean' ? pSet.haptics : fallback.settings.haptics,
+            quality:
+                typeof pSet.quality === 'string' && (VALID_QUALITIES as readonly string[]).includes(pSet.quality)
+                    ? (pSet.quality as GraphicsQuality)
+                    : fallback.settings.quality,
+        };
+
+        return {
+            version: 2,
+            coins,
+            gems,
+            selectedFruitId,
+            selectedModeId,
+            selectedIslandId,
+            unlockedFruitIds,
+            bestPercentByKey,
+            stats,
+            settings,
+        };
     }
 
     private _save(): void {

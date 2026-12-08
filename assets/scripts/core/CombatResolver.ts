@@ -14,6 +14,8 @@ export interface CombatActorView {
     readonly trailCells: readonly number[];
     readonly teamId?: number;
     readonly shieldTimer?: number;
+    readonly shieldGraceTimer?: number;
+    readonly isBot?: boolean;
 }
 
 export interface BoundaryOutcome {
@@ -25,8 +27,11 @@ export interface BoundaryOutcome {
 }
 
 export interface HeadOnOutcome {
+    readonly kind: 'eliminate' | 'shield_block';
     readonly loserId: number;
     readonly winnerId: number;
+    readonly blockedIds: readonly number[];
+    readonly consumeWinnerShield: boolean;
     readonly reason: string;
 }
 
@@ -144,7 +149,12 @@ export class CombatResolver {
 
     /**
      * Evaluates head-on body overlap between two living characters.
-     * Teammates never eliminate each other; active Shield Orb overrides territory tiebreakers.
+     * Invariants:
+     * - Teammates never eliminate each other.
+     * - Actors under post-shield grace never die on head-on overlap.
+     * - Home territory (`!outside`) is ALWAYS safe: a shielded attacker outside cannot kill a defender on home turf.
+     * - If both outside actors have Shield, both are protected (`shield_block`) and neither dies.
+     * - If one outside actor has Shield and wins, their Shield is consumed (`consumeWinnerShield = true`).
      */
     public static resolveHeadOn(
         a: CombatActorView,
@@ -153,6 +163,7 @@ export class CombatResolver {
     ): HeadOnOutcome | null {
         if (!a.alive || !b.alive) return null;
         if (a.teamId && b.teamId && a.teamId === b.teamId) return null;
+        if ((a.shieldGraceTimer ?? 0) > 0 || (b.shieldGraceTimer ?? 0) > 0) return null;
 
         const hitDist = config.CHARACTER_RADIUS * 1.6;
         const dx = a.x - b.x;
@@ -167,22 +178,141 @@ export class CombatResolver {
 
         const aShield = (a.shieldTimer ?? 0) > 0;
         const bShield = (b.shieldTimer ?? 0) > 0;
-        if (aShield && !bShield) {
-            return { loserId: b.id, winnerId: a.id, reason: `Smashed by ${a.name}'s Shield!` };
-        }
-        if (bShield && !aShield) {
-            return { loserId: a.id, winnerId: b.id, reason: `Smashed by ${b.name}'s Shield!` };
+
+        // Home turf is ALWAYS safe for the defender
+        if (!a.outside && b.outside) {
+            if (bShield) {
+                return {
+                    kind: 'shield_block',
+                    loserId: -1,
+                    winnerId: -1,
+                    blockedIds: [b.id],
+                    consumeWinnerShield: false,
+                    reason: `Shield saved ${b.name} from ${a.name}!`,
+                };
+            }
+            return {
+                kind: 'eliminate',
+                loserId: b.id,
+                winnerId: a.id,
+                blockedIds: [],
+                consumeWinnerShield: false,
+                reason: `Collided with ${a.name} on their turf!`,
+            };
         }
 
-        if (!a.outside && b.outside) {
-            return { loserId: b.id, winnerId: a.id, reason: `Collided with ${a.name} on their turf!` };
-        }
         if (a.outside && !b.outside) {
-            return { loserId: a.id, winnerId: b.id, reason: `Collided with ${b.name} on their turf!` };
+            if (aShield) {
+                return {
+                    kind: 'shield_block',
+                    loserId: -1,
+                    winnerId: -1,
+                    blockedIds: [a.id],
+                    consumeWinnerShield: false,
+                    reason: `Shield saved ${a.name} from ${b.name}!`,
+                };
+            }
+            return {
+                kind: 'eliminate',
+                loserId: a.id,
+                winnerId: b.id,
+                blockedIds: [],
+                consumeWinnerShield: false,
+                reason: `Collided with ${b.name} on their turf!`,
+            };
         }
-        if (a.territoryCells >= b.territoryCells) {
-            return { loserId: b.id, winnerId: a.id, reason: `Head-on clash with ${a.name}!` };
+
+        // Both actors are outside their territory
+        if (aShield && bShield) {
+            return {
+                kind: 'shield_block',
+                loserId: -1,
+                winnerId: -1,
+                blockedIds: [a.id, b.id],
+                consumeWinnerShield: false,
+                reason: `Shield clash between ${a.name} and ${b.name}!`,
+            };
         }
-        return { loserId: a.id, winnerId: b.id, reason: `Head-on clash with ${b.name}!` };
+
+        if (aShield && !bShield) {
+            return {
+                kind: 'eliminate',
+                loserId: b.id,
+                winnerId: a.id,
+                blockedIds: [],
+                consumeWinnerShield: true,
+                reason: `Smashed by ${a.name}'s Shield!`,
+            };
+        }
+
+        if (bShield && !aShield) {
+            return {
+                kind: 'eliminate',
+                loserId: a.id,
+                winnerId: b.id,
+                blockedIds: [],
+                consumeWinnerShield: true,
+                reason: `Smashed by ${b.name}'s Shield!`,
+            };
+        }
+
+        if (a.territoryCells > b.territoryCells) {
+            return {
+                kind: 'eliminate',
+                loserId: b.id,
+                winnerId: a.id,
+                blockedIds: [],
+                consumeWinnerShield: false,
+                reason: `Head-on clash with ${a.name}!`,
+            };
+        }
+        if (b.territoryCells > a.territoryCells) {
+            return {
+                kind: 'eliminate',
+                loserId: a.id,
+                winnerId: b.id,
+                blockedIds: [],
+                consumeWinnerShield: false,
+                reason: `Head-on clash with ${b.name}!`,
+            };
+        }
+        // Tiebreaker: favor non-bot player if one is player, else deterministic lower id
+        if (a.isBot === false && b.isBot !== false) {
+            return {
+                kind: 'eliminate',
+                loserId: b.id,
+                winnerId: a.id,
+                blockedIds: [],
+                consumeWinnerShield: false,
+                reason: `Head-on clash with ${a.name}!`,
+            };
+        }
+        if (b.isBot === false && a.isBot !== false) {
+            return {
+                kind: 'eliminate',
+                loserId: a.id,
+                winnerId: b.id,
+                blockedIds: [],
+                consumeWinnerShield: false,
+                reason: `Head-on clash with ${b.name}!`,
+            };
+        }
+        return a.id < b.id
+            ? {
+                  kind: 'eliminate',
+                  loserId: b.id,
+                  winnerId: a.id,
+                  blockedIds: [],
+                  consumeWinnerShield: false,
+                  reason: `Head-on clash with ${a.name}!`,
+              }
+            : {
+                  kind: 'eliminate',
+                  loserId: a.id,
+                  winnerId: b.id,
+                  blockedIds: [],
+                  consumeWinnerShield: false,
+                  reason: `Head-on clash with ${b.name}!`,
+              };
     }
 }

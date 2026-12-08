@@ -13,7 +13,7 @@ import { TerritoryGrid, CELL_EMPTY, CELL_OUTSIDE } from '../assets/scripts/core/
 import { CombatResolver } from '../assets/scripts/core/CombatResolver';
 import { GameSimulation, MATCH_MILESTONES } from '../assets/scripts/core/GameSimulation';
 import { SeededRandom } from '../assets/scripts/core/MathUtils';
-import { PlayerProgressStore, StorageBackend } from '../assets/scripts/data/PlayerProgressStore';
+import { PlayerProgressStore, REVIVE_GEM_COST, StorageBackend } from '../assets/scripts/data/PlayerProgressStore';
 
 const assert = {
     ok(cond: unknown, msg?: string): void {
@@ -622,7 +622,7 @@ test('18. Power-Up Orbs (Speed, Shield blocks 1 slice, Freeze slows rivals, Coin
     assert.equal(p.storedOrb, 'speed', 'Picking up speed orb must store it in slot');
     assert.equal(sim.activatePlayerOrb(), true, 'activatePlayerOrb must activate stored orb');
     assert.ok(p.speedOrbTimer > 3.0, 'Activating speed orb must set speedOrbTimer');
-    assert.equal(p.orbsUsed, 2, 'orbsUsed counter must increment for coin pickup + speed orb activation');
+    assert.equal(p.orbsUsed, 1, 'orbsUsed counter must increment only for actual skill orb activation (not coin orb)');
 
     // 3. Freeze orb slows nearby alive rivals
     bot.x = p.x + 6;
@@ -750,6 +750,327 @@ test('19. PlayerProgressStore persists Coins/Gems/Settings and unlocks heroes vi
     assert.equal(reloaded.settings.bgm, true);
     assert.equal(reloaded.isFruitUnlocked('pineapple'), true);
     assert.equal(reloaded.getBestPercent('islands', 'crescent'), 18.0);
+});
+
+test('20. Freeze Orb ONLY freezes in-range rivals and does NOT consume orb when 0 targets exist', () => {
+    const sim = new GameSimulation(GameConfig, new SeededRandom(2001));
+    sim.startMatch('lemon', 'You');
+    const p = sim.player!;
+    // Push all bots far outside freeze radius (56 * 0.35 = 19.6u)
+    for (const c of sim.contestants) {
+        if (c.isBot) {
+            c.x = p.x + 35;
+            c.z = p.z;
+            c.freezeTimer = 0;
+        }
+    }
+    p.storedOrb = 'freeze';
+    p.orbsUsed = 0;
+    sim.consumeEvents();
+
+    const activatedEmpty = sim.activatePlayerOrb();
+    assert.equal(activatedEmpty, false, 'Freeze with 0 in-range targets must return false');
+    assert.equal(p.storedOrb, 'freeze', 'Freeze with 0 targets must NOT consume storedOrb');
+    assert.equal(p.orbsUsed, 0, 'Freeze with 0 targets must NOT increment orbsUsed');
+    for (const c of sim.contestants) {
+        if (c.isBot) assert.equal(c.freezeTimer, 0, 'Out-of-range bots must NOT be frozen');
+    }
+    const evsEmpty = sim.consumeEvents();
+    assert.ok(
+        evsEmpty.some((e) => e.type === 'ORB_NO_TARGET' && e.orbType === 'freeze' && e.isPlayer),
+        'Must emit ORB_NO_TARGET when no rivals are in freeze range'
+    );
+
+    // Move exactly ONE bot into range (10u) and keep another far (35u)
+    const bots = sim.contestants.filter((c) => c.isBot);
+    bots[0].x = p.x + 10;
+    bots[0].z = p.z;
+    const activatedHit = sim.activatePlayerOrb();
+    assert.equal(activatedHit, true, 'Freeze with 1 in-range target must activate');
+    assert.equal(p.storedOrb, null, 'Freeze must consume orb on valid hit');
+    assert.equal(p.orbsUsed, 1);
+    assert.ok(bots[0].freezeTimer >= 3.5, 'In-range bot must be frozen');
+    assert.equal(bots[1].freezeTimer, 0, 'Out-of-range bot must remain unfrozen (no global map freeze)');
+});
+
+test('21. Orb pickup never overwrites an existing skill orb and coin orb never inflates orbsUsed', () => {
+    const sim = new GameSimulation(GameConfig, new SeededRandom(2101));
+    sim.startMatch('apple', 'You');
+    const p = sim.player!;
+    p.storedOrb = 'shield';
+    p.orbsUsed = 0;
+
+    // Walking over a speed orb while holding shield must leave shield intact and speed orb active on floor
+    const speedOrb = sim.spawnOrbAt('speed', p.x, p.z);
+    sim.step(1 / 60);
+    assert.equal(p.storedOrb, 'shield', 'Held shield orb must NOT be overwritten');
+    assert.equal(speedOrb.active, true, 'Unpicked floor orb must stay active');
+
+    // Walking over a coin orb while holding shield must collect coins without touching shield or orbsUsed
+    const coinOrb = sim.spawnOrbAt('coin', p.x, p.z);
+    sim.step(1 / 60);
+    assert.equal(coinOrb.active, false, 'Coin orb must still be collected while holding a skill orb');
+    assert.equal(p.storedOrb, 'shield');
+    assert.equal(p.orbsUsed, 0, 'Coin orb must NOT increment orbsUsed');
+    assert.ok(sim.matchBonusCoins >= 15);
+});
+
+test('22. Shield head-on rules: safe home turf, dual shield block, and ram shield consumption', () => {
+    const baseActor = {
+        alive: true,
+        x: 0,
+        z: 0,
+        angle: 0,
+        trailCells: [] as number[],
+    };
+
+    // Case A: Shielded attacker outside rams defender standing safely on home turf -> defender survives, attacker shield blocks
+    const defenderHome = { ...baseActor, id: 1, name: 'You', outside: false, territoryCells: 100, shieldTimer: 0, isBot: false };
+    const shieldedAttacker = { ...baseActor, id: 2, name: 'Bot', outside: true, territoryCells: 500, shieldTimer: 4.0, isBot: true };
+    const outA = CombatResolver.resolveHeadOn(defenderHome, shieldedAttacker, GameConfig);
+    assert.ok(outA && outA.kind === 'shield_block', 'Shielded attacker outside must NOT kill defender inside home turf');
+    assert.equal(outA!.blockedIds[0], 2);
+
+    // Case B: Both outside & both shielded -> mutual shield block, neither dies
+    const s1 = { ...baseActor, id: 1, name: 'You', outside: true, territoryCells: 100, shieldTimer: 3.0, isBot: false };
+    const s2 = { ...baseActor, id: 2, name: 'Bot', outside: true, territoryCells: 400, shieldTimer: 2.0, isBot: true };
+    const outB = CombatResolver.resolveHeadOn(s1, s2, GameConfig);
+    assert.ok(outB && outB.kind === 'shield_block' && outB.blockedIds.length === 2, 'Dual shield clash must protect both');
+
+    // Case C: Both outside, only one shielded -> shielded wins AND consumes shield
+    const s3 = { ...baseActor, id: 2, name: 'Bot', outside: true, territoryCells: 400, shieldTimer: 0, isBot: true };
+    const outC = CombatResolver.resolveHeadOn(s1, s3, GameConfig);
+    assert.ok(outC && outC.kind === 'eliminate' && outC.winnerId === 1 && outC.loserId === 2 && outC.consumeWinnerShield === true);
+
+    // Case D: Post-shield grace prevents instant follow-up head-on death
+    const graced = { ...baseActor, id: 1, name: 'You', outside: true, territoryCells: 50, shieldTimer: 0, shieldGraceTimer: 0.5, isBot: false };
+    assert.equal(CombatResolver.resolveHeadOn(graced, s3, GameConfig), null, 'shieldGraceTimer must prevent instant head-on kill');
+});
+
+test('23. Atomic Revive Offer holds territory, respawns safely with Shield, blocks double-revive, and finalizes on decline', () => {
+    const sim = new GameSimulation(GameConfig, new SeededRandom(2301));
+    sim.startMatch('strawberry', 'You', undefined, { allowReviveOffer: true });
+    const p = sim.player!;
+    const bot = sim.contestants.find((c) => c.isBot && c.alive)!;
+    p.kills = 2;
+    p.storedOrb = 'speed';
+    const cellsBefore = sim.grid.getOwnerCellCount(p.territoryOwnerId);
+    assert.ok(cellsBefore > 100);
+
+    // Trigger 1st fatal elimination -> enters REVIVE_OFFER, holds territory, freezes simulation
+    sim.consumeEvents();
+    sim.eliminateContestant(p, bot, 'Your trail was sliced by bot!');
+    assert.equal(sim.phase, 'REVIVE_OFFER');
+    assert.equal(sim.canRevivePlayer(), true);
+    assert.equal(sim.grid.getOwnerCellCount(p.territoryOwnerId), cellsBefore, 'Territory must stay intact during REVIVE_OFFER');
+    const offerEvs = sim.consumeEvents();
+    assert.ok(offerEvs.some((e) => e.type === 'REVIVE_OFFER'), 'Must emit REVIVE_OFFER');
+    assert.equal(offerEvs.some((e) => e.type === 'GAME_OVER'), false, 'Must NOT emit GAME_OVER before player declines');
+
+    // Step simulation while in REVIVE_OFFER -> world must stay frozen
+    const botXBefore = bot.x;
+    sim.step(1 / 60);
+    assert.equal(bot.x, botXBefore, 'Simulation must freeze while in REVIVE_OFFER');
+
+    // Execute atomic revivePlayer() -> restores player safely on owned turf with Shield & preserves kills/orb
+    assert.equal(sim.revivePlayer(), true);
+    assert.equal(sim.phase, 'PLAYING');
+    assert.equal(sim.hasRevivedThisMatch, true);
+    assert.equal(p.alive, true);
+    assert.equal(p.outside, false);
+    assert.ok(p.shieldTimer >= 2.0 && p.shieldGraceTimer >= 1.0, 'Revive must grant protective shield & grace');
+    assert.equal(p.kills, 2, 'Revive must preserve kills');
+    assert.equal(p.storedOrb, 'speed', 'Revive must preserve storedOrb');
+    assert.equal(sim.revivePlayer(), false, 'Second revive call must fail safely');
+
+    // 2nd death in same match -> goes directly to GAME_OVER & transfers territory to killer
+    sim.consumeEvents();
+    sim.eliminateContestant(p, bot, 'Second death');
+    assert.equal(sim.phase, 'GAME_OVER');
+    assert.equal(sim.grid.getOwnerCellCount(p.territoryOwnerId), 0, 'Final death must transfer player territory');
+    assert.ok(sim.consumeEvents().some((e) => e.type === 'GAME_OVER'));
+
+    // Separate match: declining revive finalizes territory transfer & emits single GAME_OVER
+    const sim2 = new GameSimulation(GameConfig, new SeededRandom(2302));
+    sim2.startMatch('orange', 'You', undefined, { allowReviveOffer: true });
+    const p2 = sim2.player!;
+    const bot2 = sim2.contestants.find((c) => c.isBot && c.alive)!;
+    const bot2CellsBefore = sim2.grid.getOwnerCellCount(bot2.territoryOwnerId);
+    sim2.eliminateContestant(p2, bot2, 'Sliced');
+    assert.equal(sim2.phase, 'REVIVE_OFFER');
+    sim2.consumeEvents();
+    assert.equal(sim2.declineRevive(), true);
+    assert.equal(sim2.phase, 'GAME_OVER');
+    assert.equal(sim2.grid.getOwnerCellCount(p2.territoryOwnerId), 0);
+    assert.ok(sim2.grid.getOwnerCellCount(bot2.territoryOwnerId) > bot2CellsBefore, 'Declining revive must transfer turf to killer');
+    assert.equal(sim2.declineRevive(), false, 'Double decline must be no-op');
+});
+
+test('24. Teams mode teammate capture triggers player milestones & victory cleanly (no soft-lock)', () => {
+    const teamsCfg = buildModeConfig('teams');
+    const sim = new GameSimulation(teamsCfg, new SeededRandom(2401));
+    sim.startMatch('strawberry', 'You');
+    const p = sim.player!;
+    const mate = sim.contestants.find((c) => c.isBot && c.teamId === p.teamId)!;
+    assert.ok(mate);
+
+    const c = sim.grid.centerCell;
+    const wHome = sim.grid.gridToWorld(c, c);
+
+    // 1. Stamp ~22% team territory via official grid API and let TEAMMATE complete a capture -> triggers 15% milestone
+    sim.grid.stampCircle(c, c, 66, p.territoryOwnerId);
+    mate.x = wHome.wx;
+    mate.z = wHome.wz;
+    mate.prevGx = c + 1;
+    mate.prevGz = c;
+    mate.outside = true;
+    sim.grid.setTrailCell(sim.grid.indexOf(c + 1, c), mate.id);
+    sim.consumeEvents();
+    sim.step(1 / 60);
+    assert.ok((sim.reachedMilestoneMask & 1) !== 0, 'Teammate capture past 15% must trigger player milestone 1');
+
+    // 2. Stamp >96% team territory and let TEAMMATE complete a capture -> triggers VICTORY for player
+    sim.grid.stampCircle(c, c, teamsCfg.ARENA_RADIUS_CELLS, p.territoryOwnerId);
+    mate.x = wHome.wx;
+    mate.z = wHome.wz;
+    mate.prevGx = c + 1;
+    mate.prevGz = c;
+    mate.outside = true;
+    sim.grid.setTrailCell(sim.grid.indexOf(c + 1, c), mate.id);
+    sim.consumeEvents();
+    sim.step(1 / 60);
+    assert.equal(sim.phase, 'VICTORY', 'Teammate reaching >=95% team territory must trigger VICTORY for player');
+    assert.equal(sim.reachedMilestoneMask, 0b111, 'All 3 milestones must trigger');
+});
+
+test('25. Idempotent match settlement prevents double-counting rewards, kills, quests & gamesPlayed', () => {
+    const mem = new Map<string, string>();
+    const storage: StorageBackend = {
+        getItem: (k) => mem.get(k) ?? null,
+        setItem: (k, v) => mem.set(k, v),
+        removeItem: (k) => { mem.delete(k); },
+    };
+    const store = new PlayerProgressStore(storage);
+    const coins0 = store.coins;
+    const gems0 = store.gems;
+
+    const payload = {
+        modeId: 'classic' as const,
+        islandId: 'starfruit' as const,
+        peakPercent: 15.0,
+        kills: 2,
+        orbsUsed: 1,
+        isVictory: false,
+        bonusCoins: 35,
+        bonusGems: 2,
+    };
+
+    const s1 = store.settleMatchIdempotent('match-1', payload);
+    const coinsAfter1 = store.coins;
+    const gemsAfter1 = store.gems;
+    const s2 = store.settleMatchIdempotent('match-1', payload);
+
+    assert.equal(store.stats.gamesPlayed, 1, 'Repeated settlement with same token must NOT increment gamesPlayed');
+    assert.equal(store.stats.totalKills, 2, 'Repeated settlement must NOT double kills');
+    assert.equal(store.coins, coinsAfter1, 'Repeated settlement must NOT double coins');
+    assert.equal(store.gems, gemsAfter1, 'Repeated settlement must NOT double gems');
+    assert.equal(s1.coinsEarned, s2.coinsEarned);
+    assert.ok(coinsAfter1 > coins0 && gemsAfter1 === gems0 + 2);
+
+    // Gems spend & Gem hero unlock
+    assert.equal(store.spendGems(REVIVE_GEM_COST), true);
+    assert.equal(store.gems, gemsAfter1 - REVIVE_GEM_COST);
+    assert.equal(store.spendGems(999), false, 'Cannot overspend Gems');
+    store.addCurrency(0, 10);
+    assert.equal(store.unlockFruitWithGems('lemon'), true);
+    assert.equal(store.isFruitUnlocked('lemon'), true);
+});
+
+test('26. Save migration handles v1 legacy key, partial/invalid v2, corrupt JSON, and resetProgress clears legacy key', () => {
+    // 1. Legacy v1 migration
+    const mem1 = new Map<string, string>([['fruit_io_best_percent_v1', '42.5']]);
+    const st1: StorageBackend = {
+        getItem: (k) => mem1.get(k) ?? null,
+        setItem: (k, v) => mem1.set(k, v),
+        removeItem: (k) => { mem1.delete(k); },
+    };
+    const migrated = new PlayerProgressStore(st1);
+    assert.equal(migrated.getBestPercent('classic', 'starfruit'), 42.5);
+    assert.equal(migrated.stats.maxPercent, 42.5);
+
+    // resetProgress MUST wipe legacy key so 42.5 does not come back!
+    migrated.resetProgress();
+    assert.equal(migrated.getBestPercent('classic', 'starfruit'), 0);
+    assert.equal(migrated.stats.maxPercent, 0);
+    assert.equal(mem1.has('fruit_io_best_percent_v1'), false, 'resetProgress must remove legacy v1 key');
+
+    // 2. Partial / invalid v2 values sanitized cleanly
+    const mem2 = new Map<string, string>([
+        [
+            'fruitopia_profile_v2',
+            JSON.stringify({
+                coins: -50,
+                gems: NaN,
+                selectedModeId: 'hacked_mode',
+                selectedIslandId: 'invalid_island',
+                selectedFruitId: 'pineapple', // locked!
+                unlockedFruitIds: ['lemon'],
+                settings: { quality: 'ultra_99k', controlStyle: 'invalid', sfx: false },
+                stats: { gamesPlayed: 4, totalKills: -2 },
+            }),
+        ],
+    ]);
+    const st2: StorageBackend = { getItem: (k) => mem2.get(k) ?? null, setItem: (k, v) => mem2.set(k, v) };
+    const sanitized = new PlayerProgressStore(st2);
+    assert.equal(sanitized.coins, 0);
+    assert.equal(sanitized.gems, 5);
+    assert.equal(sanitized.selectedModeId, 'classic');
+    assert.equal(sanitized.selectedIslandId, 'starfruit');
+    assert.equal(sanitized.selectedFruitId, 'random', 'Locked selectedFruitId must fallback to random');
+    assert.equal(sanitized.isFruitUnlocked('lemon'), true, 'Valid unlocked fruit must be preserved');
+    assert.equal(sanitized.isFruitUnlocked('strawberry'), true, 'Starter fruits always preserved');
+    assert.equal(sanitized.settings.sfx, false, 'Valid setting must be preserved');
+    assert.equal(sanitized.settings.quality, 'high', 'Invalid enum must fallback safely');
+    assert.equal(sanitized.stats.gamesPlayed, 4);
+    assert.equal(sanitized.stats.totalKills, 0);
+
+    // 3. Corrupted JSON recovers cleanly
+    const mem3 = new Map<string, string>([['fruitopia_profile_v2', '{broken json!!!']]);
+    const st3: StorageBackend = { getItem: (k) => mem3.get(k) ?? null, setItem: (k, v) => mem3.set(k, v) };
+    const recovered = new PlayerProgressStore(st3);
+    assert.equal(recovered.coins, 100);
+    assert.equal(recovered.gems, 5);
+});
+
+test('27. TerritoryGrid stampCircle has no cardinal spikes & Chamfer wallDist is smooth on diagonals', () => {
+    const grid = new TerritoryGrid(GameConfig);
+    const c = grid.centerCell;
+    grid.stampCircle(c, c, 12, 1);
+    // Cardinal tip at exactly +12 must NOT protrude as a 1-cell spike
+    assert.equal(grid.getOwnerAt(c + 12, c), 0, 'stampCircle(12) must not create single-cell cardinal spike at +12');
+    assert.equal(grid.getOwnerAt(c + 11, c), 1, 'Interior cell at +11 must be owned');
+
+    // Chamfer wallDist at 45-degree boundary must approximate Euclidean distance (not Manhattan 1.41x error)
+    const r = GameConfig.ARENA_RADIUS_CELLS;
+    const diagDistFromCenter = r - 8;
+    const gx = Math.round(c + diagDistFromCenter * Math.SQRT1_2);
+    const gz = Math.round(c + diagDistFromCenter * Math.SQRT1_2);
+    const wd = grid.getWallDistanceCells(gx, gz);
+    assert.ok(wd >= 7 && wd <= 10, `Diagonal cell 8u from rim should have smooth Chamfer wallDist ~8, got ${wd}`);
+});
+
+test('28. Safe bot respawn avoids dropping bots on top of player in crowded Small Map', () => {
+    const smallCfg = buildModeConfig('small_map');
+    const sim = new GameSimulation(smallCfg, new SeededRandom(2801));
+    sim.startMatch('apple', 'You');
+    const p = sim.player!;
+    const bot = sim.contestants.find((c) => c.isBot)!;
+    // Stamp huge territory around center owned by player so center is crowded
+    sim.grid.stampCircle(sim.grid.centerCell, sim.grid.centerCell, 42, p.territoryOwnerId);
+    bot.alive = false;
+    sim.spawnContestant(bot);
+    const distFromPlayer = Math.hypot(bot.x - p.x, bot.z - p.z);
+    assert.ok(distFromPlayer > 4.0, `Respawned bot must stay clear of player, got dist=${distFromPlayer.toFixed(2)}`);
 });
 
 console.log(`\nALL ${passed}/${passed} CORE SIMULATION TESTS PASSED!`);

@@ -51,6 +51,7 @@ export class TerritoryGrid {
 
     private readonly _bfsVisited: Uint8Array;
     private readonly _bfsQueue: Int32Array;
+    private readonly _wallChamfer: Uint16Array;
     private readonly _ownerCounts: Int32Array;
     private readonly _stolenFlags: Uint8Array;
     private readonly _ownerMinX: Int16Array;
@@ -74,6 +75,7 @@ export class TerritoryGrid {
         this.wallDistGrid = new Uint8Array(total);
         this._bfsVisited = new Uint8Array(total);
         this._bfsQueue = new Int32Array(total);
+        this._wallChamfer = new Uint16Array(total);
         this._ownerCounts = new Int32Array(256);
         this._stolenFlags = new Uint8Array(256);
         this._ownerMinX = new Int16Array(256);
@@ -194,73 +196,98 @@ export class TerritoryGrid {
     }
 
     /**
-     * Multi-source BFS computing exact cell distance (1..MAX_WALL_DIST) from outer coastline/wall.
-     * Powers O(1) Wall-Edge Speed Boost & smooth coastal deflection on every island shape.
+     * Two-pass 8-neighbor Chamfer distance transform (cardinal +2, diagonal +3, scaled by 1/2)
+     * approximating smooth Euclidean cell distance (1..MAX_WALL_DIST) from outer coastline/wall.
+     * Eliminates diamond Manhattan stepping on diagonal/curved island coastlines with zero GC.
      */
     private _buildWallDistanceField(): void {
         const s = this.size;
         const owner = this.ownerGrid;
         const dist = this.wallDistGrid;
-        const queue = this._bfsQueue;
-        let head = 0;
-        let tail = 0;
+        const ch = this._wallChamfer;
+        const cap = MAX_WALL_DIST * 2;
 
         for (let gz = 0; gz < s; gz++) {
             const row = gz * s;
+            const atZBorder = gz === 0 || gz === s - 1;
             for (let gx = 0; gx < s; gx++) {
                 const idx = row + gx;
-                if (owner[idx] === CELL_OUTSIDE) continue;
-                const atBorder =
-                    gx === 0 ||
-                    gx === s - 1 ||
-                    gz === 0 ||
-                    gz === s - 1 ||
-                    owner[idx - 1] === CELL_OUTSIDE ||
-                    owner[idx + 1] === CELL_OUTSIDE ||
-                    owner[idx - s] === CELL_OUTSIDE ||
-                    owner[idx + s] === CELL_OUTSIDE;
-                if (atBorder) {
-                    dist[idx] = 1;
-                    queue[tail++] = idx;
+                if (owner[idx] === CELL_OUTSIDE) {
+                    ch[idx] = 0;
+                } else if (atZBorder || gx === 0 || gx === s - 1) {
+                    ch[idx] = 2;
+                } else {
+                    ch[idx] = cap;
                 }
             }
         }
 
-        while (head < tail) {
-            const curr = queue[head++];
-            const nextD = dist[curr] + 1;
-            if (nextD >= MAX_WALL_DIST) continue;
+        // Pass 1: Top-left -> bottom-right
+        for (let gz = 0; gz < s; gz++) {
+            const row = gz * s;
+            const hasPrevZ = gz > 0;
+            const prevRow = row - s;
+            for (let gx = 0; gx < s; gx++) {
+                const idx = row + gx;
+                let v = ch[idx];
+                if (v === 0) continue;
+                if (gx > 0) {
+                    const c = ch[idx - 1] + 2;
+                    if (c < v) v = c;
+                }
+                if (hasPrevZ) {
+                    const cN = ch[prevRow + gx] + 2;
+                    if (cN < v) v = cN;
+                    if (gx > 0) {
+                        const cNW = ch[prevRow + gx - 1] + 3;
+                        if (cNW < v) v = cNW;
+                    }
+                    if (gx < s - 1) {
+                        const cNE = ch[prevRow + gx + 1] + 3;
+                        if (cNE < v) v = cNE;
+                    }
+                }
+                ch[idx] = v;
+            }
+        }
 
-            const gx = curr % s;
-            const gz = (curr / s) | 0;
+        // Pass 2: Bottom-right -> top-left
+        for (let gz = s - 1; gz >= 0; gz--) {
+            const row = gz * s;
+            const hasNextZ = gz < s - 1;
+            const nextRow = row + s;
+            for (let gx = s - 1; gx >= 0; gx--) {
+                const idx = row + gx;
+                let v = ch[idx];
+                if (v === 0) continue;
+                if (gx < s - 1) {
+                    const c = ch[idx + 1] + 2;
+                    if (c < v) v = c;
+                }
+                if (hasNextZ) {
+                    const cS = ch[nextRow + gx] + 2;
+                    if (cS < v) v = cS;
+                    if (gx < s - 1) {
+                        const cSE = ch[nextRow + gx + 1] + 3;
+                        if (cSE < v) v = cSE;
+                    }
+                    if (gx > 0) {
+                        const cSW = ch[nextRow + gx - 1] + 3;
+                        if (cSW < v) v = cSW;
+                    }
+                }
+                ch[idx] = v;
+            }
+        }
 
-            if (gx > 0) {
-                const n = curr - 1;
-                if (dist[n] > nextD) {
-                    dist[n] = nextD;
-                    queue[tail++] = n;
-                }
-            }
-            if (gx < s - 1) {
-                const n = curr + 1;
-                if (dist[n] > nextD) {
-                    dist[n] = nextD;
-                    queue[tail++] = n;
-                }
-            }
-            if (gz > 0) {
-                const n = curr - s;
-                if (dist[n] > nextD) {
-                    dist[n] = nextD;
-                    queue[tail++] = n;
-                }
-            }
-            if (gz < s - 1) {
-                const n = curr + s;
-                if (dist[n] > nextD) {
-                    dist[n] = nextD;
-                    queue[tail++] = n;
-                }
+        const total = s * s;
+        for (let i = 0; i < total; i++) {
+            const v = ch[i];
+            if (v === 0) {
+                dist[i] = 0;
+            } else {
+                const d = (v + 1) >> 1;
+                dist[i] = d > MAX_WALL_DIST ? MAX_WALL_DIST : d < 1 ? 1 : d;
             }
         }
     }
@@ -352,8 +379,9 @@ export class TerritoryGrid {
 
     public stampCircle(cx: number, cz: number, radiusCells: number, ownerId: number): number {
         const s = this.size;
-        const rCeil = Math.ceil(radiusCells);
-        const rSq = radiusCells * radiusCells;
+        const effR = radiusCells >= 2 ? radiusCells - 0.35 : radiusCells;
+        const rCeil = Math.ceil(effR);
+        const rSq = effR * effR;
         let stamped = 0;
         let minX = s;
         let maxX = -1;
