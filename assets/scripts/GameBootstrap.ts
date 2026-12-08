@@ -175,6 +175,10 @@ export class GameBootstrap extends Component {
         if (typeof document !== 'undefined') {
             document.title = 'Fruitopia';
         }
+        if (typeof window !== 'undefined') {
+            const hideBoot = (window as unknown as { __HIDE_BOOT_SPLASH__?: () => void }).__HIDE_BOOT_SPLASH__;
+            if (typeof hideBoot === 'function') hideBoot();
+        }
         if (sys.isMobile && sys.isBrowser && screen.devicePixelRatio > 2.0) {
             view.enableRetina(false);
         }

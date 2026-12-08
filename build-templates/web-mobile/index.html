@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+
+  <title>Fruitopia</title>
+
+  <!--http://www.html5rocks.com/en/mobile/mobifying/-->
+  <meta name="viewport"
+        content="width=device-width,user-scalable=no,initial-scale=1,minimum-scale=1,maximum-scale=1,minimal-ui=true,viewport-fit=cover"/>
+
+  <!--https://developer.apple.com/library/safari/documentation/AppleApplications/Reference/SafariHTMLRef/Articles/MetaTags.html-->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="format-detection" content="telephone=no">
+
+  <!-- force webkit on 360 -->
+  <meta name="renderer" content="webkit"/>
+  <meta name="force-rendering" content="webkit"/>
+  <!-- force edge on IE -->
+  <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1"/>
+  <meta name="msapplication-tap-highlight" content="no">
+
+  <!-- force full screen on some browser -->
+  <meta name="full-screen" content="yes"/>
+  <meta name="x5-fullscreen" content="true"/>
+  <meta name="360-fullscreen" content="true"/>
+
+  <!--fix fireball/issues/3568 -->
+  <meta name="x5-page-mode" content="app">
+
+  <link rel="stylesheet" type="text/css" href="style.css"/>
+
+  <style>
+    html, body {
+      background: #2288F0;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+    }
+    #boot-splash {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(180deg, #1E7CE6 0%, #37B0FF 54%, #1A6CD0 100%);
+      color: #FFFFFF;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      user-select: none;
+      transition: opacity 0.25s ease-out;
+    }
+    #boot-splash.boot-hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .boot-logo {
+      font-size: clamp(34px, 9vw, 56px);
+      font-weight: 900;
+      letter-spacing: 2px;
+      color: #FFE448;
+      text-shadow: 0 4px 0 #3E1D72, 0 8px 20px rgba(10, 26, 62, 0.35);
+      margin-bottom: 22px;
+    }
+    .boot-track {
+      width: min(260px, 68vw);
+      height: 12px;
+      border-radius: 999px;
+      background: rgba(14, 28, 58, 0.42);
+      border: 2px solid rgba(255, 255, 255, 0.72);
+      overflow: hidden;
+    }
+    .boot-bar {
+      width: 42%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #FFA614, #FFE45C);
+      animation: fruitopiaBootSlide 1.15s ease-in-out infinite;
+    }
+    @keyframes fruitopiaBootSlide {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(260%); }
+    }
+  </style>
+</head>
+<body>
+  <div id="boot-splash" aria-label="Loading Fruitopia">
+    <div class="boot-logo">FRUITOPIA</div>
+    <div class="boot-track"><div class="boot-bar"></div></div>
+  </div>
+
+  <div id="GameDiv" cc_exact_fit_screen="true">
+      <div id="Cocos3dGameContainer">
+        <canvas id="GameCanvas" oncontextmenu="event.preventDefault()" tabindex="99"></canvas>
+      </div>
+    </div>
+
+<script>
+  window.__HIDE_BOOT_SPLASH__ = function () {
+    var el = document.getElementById('boot-splash');
+    if (!el || el.classList.contains('boot-hidden')) return;
+    el.classList.add('boot-hidden');
+    setTimeout(function () {
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    }, 280);
+  };
+  // Safety fallback in case bootstrap stalls
+  setTimeout(function () {
+    if (window.__HIDE_BOOT_SPLASH__) window.__HIDE_BOOT_SPLASH__();
+  }, 12000);
+</script>
+
+<!-- Polyfills bundle. -->
+<script src="src/polyfills.bundle.js" charset="utf-8"> </script>
+
+<!-- SystemJS support. -->
+<script src="src/system.bundle.js" charset="utf-8"> </script>
+
+<!-- Import map -->
+<script src="src/import-map.json" type="systemjs-importmap" charset="utf-8"> </script>
+
+<script>
+    System.import('./index.js').catch(function(err) { console.error(err); })
+</script>
+
+</body>
+</html>

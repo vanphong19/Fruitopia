@@ -1,4 +1,5 @@
 import {
+    BlockInputEvents,
     Button,
     Color,
     Graphics,
@@ -8,6 +9,7 @@ import {
     Node,
     Overflow,
     UITransform,
+    VerticalTextAlignment,
     Widget,
 } from 'cc';
 
@@ -38,8 +40,12 @@ export interface ButtonStyle {
 
 /**
  * Programmatic UI factory for crisp, cute, fruit-themed Cocos 2D UI nodes.
+ * Includes global safeguards against Cocos Graphics.roundRect spike artifacts
+ * and Label Overflow.NONE left/right alignment drift.
  */
 export class UIBuilder {
+    public static readonly MIN_TOUCH_TARGET = 44;
+
     public static createUINode(name: string, parent: Node, width: number = 0, height: number = 0): Node {
         const node = new Node(name);
         node.layer = Layers.Enum.UI_2D;
@@ -47,6 +53,34 @@ export class UIBuilder {
         ui.setContentSize(width, height);
         parent.addChild(node);
         return node;
+    }
+
+    /**
+     * Draws a rounded rectangle or true circle without Cocos `roundRect` diamond/ear spikes
+     * (which occur when `radius === min(w, h) * 0.5`).
+     */
+    public static drawSafeRoundedPath(
+        g: Graphics,
+        x: number,
+        y: number,
+        width: number,
+        height: number,
+        radius: number
+    ): void {
+        const minDim = Math.min(width, height);
+        if (minDim <= 0) return;
+
+        if (Math.abs(width - height) <= 1.25 && radius >= minDim * 0.46) {
+            g.circle(x + width * 0.5, y + height * 0.5, minDim * 0.5);
+            return;
+        }
+
+        const safeR = Math.max(0, Math.min(radius, minDim * 0.5 - 1.25));
+        if (safeR < 0.5) {
+            g.rect(x, y, width, height);
+        } else {
+            g.roundRect(x, y, width, height, safeR);
+        }
     }
 
     public static drawRoundedPanel(node: Node, style: PanelStyle): Graphics {
@@ -58,18 +92,18 @@ export class UIBuilder {
         if (style.shadowColor) {
             const dy = style.shadowOffsetY ?? -6;
             g.fillColor = style.shadowColor;
-            g.roundRect(x, y + dy, style.width, style.height, style.radius);
+            UIBuilder.drawSafeRoundedPath(g, x, y + dy, style.width, style.height, style.radius);
             g.fill();
         }
 
         g.fillColor = style.fillColor;
-        g.roundRect(x, y, style.width, style.height, style.radius);
+        UIBuilder.drawSafeRoundedPath(g, x, y, style.width, style.height, style.radius);
         g.fill();
 
         if (style.strokeColor && (style.strokeWidth ?? 0) > 0) {
             g.strokeColor = style.strokeColor;
             g.lineWidth = style.strokeWidth!;
-            g.roundRect(x, y, style.width, style.height, style.radius);
+            UIBuilder.drawSafeRoundedPath(g, x, y, style.width, style.height, style.radius);
             g.stroke();
         }
         return g;
@@ -86,21 +120,36 @@ export class UIBuilder {
             outlineColor?: Color;
             outlineWidth?: number;
             horizontalAlign?: HorizontalTextAlignment;
+            verticalAlign?: VerticalTextAlignment;
             width?: number;
             height?: number;
+            lineHeight?: number;
             overflow?: Overflow;
         }
     ): Label {
-        const node = UIBuilder.createUINode(name, parent, options?.width ?? 200, options?.height ?? fontSize + 10);
+        const width = options?.width ?? 200;
+        const height = options?.height ?? Math.max(fontSize + 10, Math.round(fontSize * 1.4));
+        const node = UIBuilder.createUINode(name, parent, width, height);
         const label = node.addComponent(Label);
+        const hAlign = options?.horizontalAlign ?? Label.HorizontalAlign.CENTER;
+
         label.string = text;
         label.fontSize = fontSize;
-        label.lineHeight = Math.round(fontSize * 1.2);
+        label.lineHeight = options?.lineHeight ?? Math.round(fontSize * 1.24);
         label.color = color;
         label.isBold = options?.bold ?? false;
-        label.horizontalAlign = options?.horizontalAlign ?? Label.HorizontalAlign.CENTER;
-        label.verticalAlign = Label.VerticalAlign.CENTER;
-        label.overflow = options?.overflow ?? Label.Overflow.NONE;
+        label.horizontalAlign = hAlign;
+        label.verticalAlign = options?.verticalAlign ?? Label.VerticalAlign.CENTER;
+
+        // Cocos Label with Overflow.NONE ignores UITransform.width and centers text even when
+        // horizontalAlign is LEFT or RIGHT. Default non-centered labels to SHRINK so alignment is exact.
+        if (options?.overflow !== undefined) {
+            label.overflow = options.overflow;
+        } else if (hAlign !== Label.HorizontalAlign.CENTER) {
+            label.overflow = Label.Overflow.SHRINK;
+        } else {
+            label.overflow = Label.Overflow.NONE;
+        }
 
         if (options?.outlineColor && (options.outlineWidth ?? 0) > 0) {
             label.enableOutline = true;
@@ -111,7 +160,9 @@ export class UIBuilder {
     }
 
     public static createPillButton(parent: Node, style: ButtonStyle): { node: Node; label: Label; graphics: Graphics } {
-        const node = UIBuilder.createUINode(style.name, parent, style.width, style.height);
+        const hitW = Math.max(UIBuilder.MIN_TOUCH_TARGET, style.width);
+        const hitH = Math.max(UIBuilder.MIN_TOUCH_TARGET, style.height);
+        const node = UIBuilder.createUINode(style.name, parent, hitW, hitH);
         const g = UIBuilder.drawRoundedPanel(node, {
             width: style.width,
             height: style.height,
@@ -120,7 +171,7 @@ export class UIBuilder {
             strokeColor: new Color(255, 255, 255, 210),
             strokeWidth: 3,
             shadowColor: style.bottomLipColor,
-            shadowOffsetY: -6,
+            shadowOffsetY: -5,
         });
 
         const hasOutline = style.outlineColor !== null;
@@ -134,8 +185,9 @@ export class UIBuilder {
                 bold: true,
                 outlineColor: hasOutline ? (style.outlineColor ?? new Color(18, 28, 42, 180)) : undefined,
                 outlineWidth: hasOutline ? 2 : 0,
-                width: style.width - 16,
+                width: Math.max(24, style.width - 18),
                 height: style.height,
+                overflow: Label.Overflow.SHRINK,
             }
         );
 
@@ -145,6 +197,30 @@ export class UIBuilder {
         btn.duration = 0.08;
         node.on(Button.EventType.CLICK, style.onClick);
         return { node, label, graphics: g };
+    }
+
+    /**
+     * Attaches a full-screen input blocker + dark translucent scrim to any modal root
+     * so background HUD, Home Hub, or gameplay touches cannot bleed through.
+     */
+    public static attachModalBlocker(
+        root: Node,
+        scrimColor: Color = new Color(8, 18, 36, 178),
+        onBackdropTap?: () => void
+    ): Node {
+        if (!root.getComponent(BlockInputEvents)) {
+            root.addComponent(BlockInputEvents);
+        }
+        const scrim = UIBuilder.createUINode('ModalBackdrop', root, 2800, 2800);
+        const g = scrim.addComponent(Graphics);
+        g.fillColor = scrimColor;
+        g.rect(-1400, -1400, 2800, 2800);
+        g.fill();
+        scrim.setSiblingIndex(0);
+        if (onBackdropTap) {
+            scrim.on(Node.EventType.TOUCH_END, () => onBackdropTap());
+        }
+        return scrim;
     }
 
     public static alignWidget(

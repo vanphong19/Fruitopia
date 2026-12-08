@@ -13,23 +13,21 @@ import {
     Widget,
     view,
 } from 'cc';
+import { ResponsiveLayout } from './ResponsiveLayout';
 import { UIBuilder } from './UIBuilder';
 
-const MIN_SPLASH_SEC = 1.05;
-const HOLD_AT_100_SEC = 0.16;
-const FADE_OUT_SEC = 0.28;
+const MIN_SPLASH_SEC = 0.95;
+const HOLD_AT_100_SEC = 0.14;
+const FADE_OUT_SEC = 0.26;
 
 const BAR_FILL_COLOR = new Color(255, 168, 12, 255);
-const BAR_SHINE_COLOR = new Color(255, 244, 152, 185);
-const VEIL_PORTRAIT_COLOR = new Color(36, 134, 238, 118);
-const VEIL_LANDSCAPE_COLOR = new Color(16, 52, 118, 148);
+const BAR_SHINE_COLOR = new Color(255, 244, 152, 190);
 
 /**
  * Full-screen Fruitopia Splash Screen optimized for mobile & web:
- * - SpriteFrame-first loading (preserves Inspector Texture Compression ASTC/ETC2 & filter settings),
- *   with automatic ImageAsset fallback if Inspector Type has not yet been switched to sprite-frame
- * - Responsive two-layer artwork framing across Portrait & Landscape with zero logo clipping
- * - Real-time smooth loading progress bar with zero per-frame Color allocations
+ * - Clean tropical sky-to-ocean gradient backdrop (eliminates duplicate blurred-bleed double-crown artifacts)
+ * - Unclipped Hero Fruitopia splash poster framed crisply across Portrait & Landscape
+ * - Properly aligned LoadingStatus (left) & LoadingPercent (right) via ResponsiveLayout
  * - Automatically releases splash VRAM (`decRef()`) and destroys its UI hierarchy upon fade-out
  */
 export class SplashScreenView {
@@ -37,11 +35,9 @@ export class SplashScreenView {
 
     private readonly _canvasTransform: UITransform;
     private readonly _opacity: UIOpacity;
-    private readonly _solidBg: Graphics;
-    private readonly _bgCoverNode: Node;
-    private readonly _bgCoverTransform: UITransform;
-    private readonly _bgCoverSprite: Sprite;
-    private readonly _bgVeil: Graphics;
+    private readonly _bgGradient: Graphics;
+    private readonly _heroFrame: Node;
+    private readonly _heroFrameGraphics: Graphics;
     private readonly _heroNode: Node;
     private readonly _heroTransform: UITransform;
     private readonly _heroSprite: Sprite;
@@ -89,25 +85,16 @@ export class SplashScreenView {
         this._opacity = this.root.addComponent(UIOpacity);
         this._opacity.opacity = 255;
 
-        // Layer 0: Vibrant sky-blue instant backdrop so frame 0 has zero black flash
-        const solidBgNode = UIBuilder.createUINode('SplashSolidBg', this.root, 2400, 2400);
-        this._solidBg = solidBgNode.addComponent(Graphics);
-        this._solidBg.fillColor = new Color(40, 148, 248, 255);
-        this._solidBg.rect(-1200, -1200, 2400, 2400);
-        this._solidBg.fill();
+        // Layer 0: Smooth tropical sky-to-ocean multi-band gradient (no double-crown bleed seam!)
+        const bgNode = UIBuilder.createUINode('SplashGradientBg', this.root, 2600, 2600);
+        this._bgGradient = bgNode.addComponent(Graphics);
 
-        // Layer 1: Full-bleed cover artwork bleed behind the hero frame (eliminates letterbox bars)
-        this._bgCoverNode = UIBuilder.createUINode('SplashBgCover', this.root, 960, 1280);
-        this._bgCoverTransform = this._bgCoverNode.getComponent(UITransform)!;
-        this._bgCoverSprite = this._bgCoverNode.addComponent(Sprite);
-        this._bgCoverSprite.sizeMode = Sprite.SizeMode.CUSTOM;
-        this._bgCoverNode.active = false;
+        // Layer 1: Subtle poster backing frame (only visible on wide landscape viewports)
+        this._heroFrame = UIBuilder.createUINode('SplashHeroFrame', this.root, 500, 620);
+        this._heroFrameGraphics = this._heroFrame.addComponent(Graphics);
+        this._heroFrame.active = false;
 
-        // Layer 2: Soft translucent sky veil over the bleed layer so the crisp hero artwork pops cleanly
-        const veilNode = UIBuilder.createUINode('SplashBgVeil', this.root, 2400, 2400);
-        this._bgVeil = veilNode.addComponent(Graphics);
-
-        // Layer 3: Crisp unclipped Hero Fruitopia splash poster
+        // Layer 2: Crisp unclipped Hero Fruitopia splash poster
         this._heroNode = UIBuilder.createUINode('SplashHeroArt', this.root, 768, 1024);
         this._heroTransform = this._heroNode.getComponent(UITransform)!;
         this._heroSprite = this._heroNode.addComponent(Sprite);
@@ -131,7 +118,7 @@ export class SplashScreenView {
         );
         this._fallbackTitle.node.setPosition(0, 72, 0);
 
-        // Layer 4: Juicy Loading Progress Bar Card anchored cleanly near bottom center
+        // Layer 3: Juicy Loading Progress Bar Card anchored cleanly near bottom center
         const cardW = 328;
         const cardH = 74;
         this._barCard = UIBuilder.createUINode('SplashProgressCard', this.root, cardW, cardH);
@@ -149,7 +136,8 @@ export class SplashScreenView {
                 outlineColor: new Color(14, 26, 52, 220),
                 outlineWidth: 2,
                 horizontalAlign: Label.HorizontalAlign.LEFT,
-                width: 210,
+                width: 214,
+                height: 22,
             }
         );
 
@@ -164,7 +152,8 @@ export class SplashScreenView {
                 outlineColor: new Color(14, 26, 52, 220),
                 outlineWidth: 2,
                 horizontalAlign: Label.HorizontalAlign.RIGHT,
-                width: 72,
+                width: 68,
+                height: 22,
             }
         );
 
@@ -180,10 +169,6 @@ export class SplashScreenView {
         return this._finished;
     }
 
-    /**
-     * Preferred Cocos 3.8 path: binds an imported SpriteFrame directly (supports ASTC/ETC2
-     * compressed textures and clean ref-counted VRAM release after splash closes).
-     */
     public setSplashSpriteFrame(sf: SpriteFrame): void {
         if (this._destroyed || !this.root || !this.root.isValid) return;
 
@@ -201,9 +186,6 @@ export class SplashScreenView {
         this._applySpriteFrame(sf);
     }
 
-    /**
-     * Fallback path used only if splash_bg.jpg has not yet been switched to Type = sprite-frame in Inspector.
-     */
     public setSplashImage(imageAsset: ImageAsset): void {
         if (this._destroyed || !this.root || !this.root.isValid) return;
 
@@ -231,9 +213,7 @@ export class SplashScreenView {
     }
 
     private _applySpriteFrame(sf: SpriteFrame): void {
-        this._bgCoverSprite.spriteFrame = sf;
         this._heroSprite.spriteFrame = sf;
-        this._bgCoverNode.active = true;
         this._heroNode.active = true;
         this._fallbackTitle.node.active = false;
         this.refreshLayout();
@@ -258,62 +238,117 @@ export class SplashScreenView {
         this._onFinished = onFinished;
     }
 
+    private _drawSkyGradient(cw: number, ch: number): void {
+        const g = this._bgGradient;
+        g.clear();
+
+        const halfW = cw * 0.6 + 80;
+        const halfH = ch * 0.6 + 80;
+        const bands = 14;
+        const totalH = halfH * 2;
+        const bandH = totalH / bands + 1;
+
+        // Smooth tropical sky -> sunlit cyan -> deep ocean bottom
+        for (let i = 0; i < bands; i++) {
+            const t = i / (bands - 1);
+            let r: number;
+            let gr: number;
+            let b: number;
+            if (t < 0.52) {
+                const k = t / 0.52;
+                r = Math.round(24 + (62 - 24) * k);
+                gr = Math.round(124 + (192 - 124) * k);
+                b = Math.round(234 + (255 - 234) * k);
+            } else {
+                const k = (t - 0.52) / 0.48;
+                r = Math.round(62 + (20 - 62) * k);
+                gr = Math.round(192 + (112 - 192) * k);
+                b = Math.round(255 + (214 - 255) * k);
+            }
+            const yTop = halfH - (i + 1) * (totalH / bands);
+            g.fillColor = new Color(r, gr, b, 255);
+            g.rect(-halfW, yTop, halfW * 2, bandH);
+            g.fill();
+        }
+
+        // Subtle sunlit radial glow behind the hero poster
+        g.fillColor = new Color(255, 252, 210, 32);
+        g.circle(0, ch * 0.06, Math.min(cw, ch) * 0.54);
+        g.fill();
+        g.fillColor = new Color(255, 255, 255, 24);
+        g.circle(0, ch * 0.08, Math.min(cw, ch) * 0.36);
+        g.fill();
+    }
+
     public refreshLayout(): void {
         if (this._destroyed || !this.root || !this.root.isValid) return;
-        const vis = view.getVisibleSize();
-        const cw = Math.max(320, vis?.width || this._canvasTransform.width || 440);
-        const ch = Math.max(320, vis?.height || this._canvasTransform.height || 920);
+        const metrics = ResponsiveLayout.getMetrics(this._canvasTransform);
+        const cw = metrics.width;
+        const ch = metrics.height;
         this._lastLayoutW = cw;
         this._lastLayoutH = ch;
-        const isPortrait = cw <= ch;
+        const isPortrait = metrics.isPortrait;
         const aspect = this._imgAspect;
 
-        // 1. Full-bleed cover layer
-        const coverScale = Math.max(cw / aspect, ch);
-        this._bgCoverTransform.setContentSize(coverScale * aspect, coverScale);
-        this._bgCoverNode.setPosition(0, 0, 0);
+        // 1. Clean tropical gradient backdrop
+        this._drawSkyGradient(cw, ch);
 
-        // 2. Soft veil over bleed layer
-        this._bgVeil.clear();
-        this._bgVeil.fillColor = isPortrait ? VEIL_PORTRAIT_COLOR : VEIL_LANDSCAPE_COLOR;
-        this._bgVeil.rect(-cw, -ch, cw * 2, ch * 2);
-        this._bgVeil.fill();
-
-        // 3. Unclipped Hero Fruitopia Artwork
+        // 2. Unclipped Hero Fruitopia Artwork
         if (isPortrait) {
-            const heroW = Math.min(cw * 1.04, ch * aspect);
-            const heroH = heroW / aspect;
+            // Fill width cleanly on Portrait; cover full height on tall phones without clipping title
+            const fitW = cw;
+            const fitH = fitW / aspect;
+            const heroH = Math.min(ch * 0.94, Math.max(fitH, ch * 0.78));
+            const heroW = heroH * aspect;
             this._heroTransform.setContentSize(heroW, heroH);
-            const yShift = Math.min(48, Math.max(0, (ch - heroH) * 0.28));
+            const yShift = Math.max(12, Math.min(44, (ch - heroH) * 0.25));
             this._heroNode.setPosition(0, yShift, 0);
+            this._heroFrame.active = false;
         } else {
-            const heroH = ch;
+            // Landscape: crisp framed poster card floating over tropical sky gradient
+            const heroH = Math.max(300, ch - 32);
             const heroW = heroH * aspect;
             this._heroTransform.setContentSize(heroW, heroH);
             this._heroNode.setPosition(0, 0, 0);
+
+            this._heroFrame.active = this._heroNode.active;
+            this._heroFrame.setPosition(0, 0, 0);
+            const fg = this._heroFrameGraphics;
+            fg.clear();
+            const pad = 10;
+            fg.fillColor = new Color(12, 34, 78, 90);
+            UIBuilder.drawSafeRoundedPath(fg, -(heroW + pad * 2) * 0.5, -(heroH + pad * 2) * 0.5 - 6, heroW + pad * 2, heroH + pad * 2, 22);
+            fg.fill();
+            fg.fillColor = new Color(255, 255, 255, 220);
+            UIBuilder.drawSafeRoundedPath(fg, -(heroW + pad) * 0.5, -(heroH + pad) * 0.5, heroW + pad, heroH + pad, 18);
+            fg.fill();
         }
 
-        // 4. Responsive Progress Card
-        const cardW = isPortrait ? Math.min(340, cw - 48) : 368;
+        // 3. Responsive Progress Card
+        const cardW = isPortrait ? Math.min(346, cw - 40) : 372;
         const cardH = 74;
         this._barInnerW = cardW - 40;
         this._barCardTransform.setContentSize(cardW, cardH);
-        this._barCardWidget.bottom = isPortrait ? 46 : 24;
+        this._barCardWidget.bottom = metrics.safeBottom + (isPortrait ? 40 : 24);
 
         UIBuilder.drawRoundedPanel(this._barCard, {
             width: cardW,
             height: cardH,
             radius: 22,
-            fillColor: new Color(18, 34, 68, 218),
-            strokeColor: new Color(255, 255, 255, 225),
+            fillColor: new Color(18, 34, 68, 226),
+            strokeColor: new Color(255, 255, 255, 232),
             strokeWidth: 3,
-            shadowColor: new Color(10, 20, 46, 125),
+            shadowColor: new Color(10, 20, 46, 130),
             shadowOffsetY: -6,
         });
 
         const halfInner = this._barInnerW * 0.5;
-        this._statusLabel.node.setPosition(-halfInner + 105, 16, 0);
-        this._percentLabel.node.setPosition(halfInner - 36, 16, 0);
+        const statusW = Math.max(120, this._barInnerW - 76);
+        this._statusLabel.node.getComponent(UITransform)!.setContentSize(statusW, 22);
+        this._statusLabel.node.setPosition(-halfInner + statusW * 0.5, 16, 0);
+
+        this._percentLabel.node.getComponent(UITransform)!.setContentSize(68, 22);
+        this._percentLabel.node.setPosition(halfInner - 34, 16, 0);
 
         this._trackNode.getComponent(UITransform)!.setContentSize(this._barInnerW, 18);
         this._trackNode.setPosition(0, -12, 0);
@@ -351,9 +386,9 @@ export class SplashScreenView {
         const maxDisplayBeforeReady = 0.92;
         const effectiveTarget = this._assetsReady
             ? Math.min(1.0, Math.max(this._targetProgress, this._elapsedSec / MIN_SPLASH_SEC))
-            : Math.min(maxDisplayBeforeReady, Math.max(this._targetProgress, this._elapsedSec * 0.22));
+            : Math.min(maxDisplayBeforeReady, Math.max(this._targetProgress, this._elapsedSec * 0.24));
 
-        const speed = this._assetsReady ? 3.8 : 2.4;
+        const speed = this._assetsReady ? 4.0 : 2.5;
         if (this._displayProgress < effectiveTarget) {
             this._displayProgress = Math.min(effectiveTarget, this._displayProgress + safeDt * speed);
         }
@@ -383,7 +418,6 @@ export class SplashScreenView {
                 this._finished = true;
                 const cb = this._onFinished;
                 this._onFinished = null;
-                // Immediately release splash VRAM & destroy splash UI hierarchy after fade-out
                 this.destroy();
                 if (cb) cb();
             }
@@ -407,25 +441,20 @@ export class SplashScreenView {
         if (barW < 2) return;
 
         const h = 14;
-        const r = Math.min(7, barW * 0.5);
-
         g.fillColor = BAR_FILL_COLOR;
-        g.roundRect(2, -h * 0.5, barW, h, r);
+        UIBuilder.drawSafeRoundedPath(g, 2, -h * 0.5, barW, h, 7);
         g.fill();
 
         const shineW = barW - 8;
         if (shineW >= 6) {
             const shineH = 5;
             g.fillColor = BAR_SHINE_COLOR;
-            g.roundRect(6, 1.5, shineW, shineH, Math.min(2.5, shineW * 0.5));
+            UIBuilder.drawSafeRoundedPath(g, 6, 1.5, shineW, shineH, 2.5);
             g.fill();
         }
     }
 
     private _releaseArtworkRefs(): void {
-        if (this._bgCoverSprite && this._bgCoverSprite.isValid) {
-            this._bgCoverSprite.spriteFrame = null;
-        }
         if (this._heroSprite && this._heroSprite.isValid) {
             this._heroSprite.spriteFrame = null;
         }
