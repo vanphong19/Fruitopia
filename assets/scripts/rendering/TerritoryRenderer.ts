@@ -1,5 +1,6 @@
 import { Color, Material, Mesh, MeshRenderer, Node, Texture2D, director, gfx, utils } from 'cc';
-import { FruitTheme, TerritoryPatternType } from '../config/FruitCatalog';
+import { ArenaShapeId, getArenaShapeMeta, sampleArenaBoundaryPoints } from '../config/ArenaShapes';
+import { TerritoryPatternType } from '../config/FruitCatalog';
 import { IGameConfig } from '../config/GameConfig';
 import { ContestantState } from '../core/GameSimulation';
 import { CELL_EMPTY, CELL_OUTSIDE, TerritoryGrid } from '../core/TerritoryGrid';
@@ -17,44 +18,75 @@ function packRGBA32(r: number, g: number, b: number, a: number = 255): number {
     return ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
 }
 
+function blendRGBA32(dst32: number, src32: number, alpha255: number): number {
+    if (alpha255 >= 255) return src32;
+    if (alpha255 <= 0) return dst32;
+    const inv = 255 - alpha255;
+    if (IS_LITTLE_ENDIAN) {
+        const dr = dst32 & 255;
+        const dg = (dst32 >>> 8) & 255;
+        const db = (dst32 >>> 16) & 255;
+        const sr = src32 & 255;
+        const sg = (src32 >>> 8) & 255;
+        const sb = (src32 >>> 16) & 255;
+        const r = (dr * inv + sr * alpha255 + 127) >> 8;
+        const g = (dg * inv + sg * alpha255 + 127) >> 8;
+        const b = (db * inv + sb * alpha255 + 127) >> 8;
+        return ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0;
+    }
+    const dr = (dst32 >>> 24) & 255;
+    const dg = (dst32 >>> 16) & 255;
+    const db = (dst32 >>> 8) & 255;
+    const sr = (src32 >>> 24) & 255;
+    const sg = (src32 >>> 16) & 255;
+    const sb = (src32 >>> 8) & 255;
+    const r = (dr * inv + sr * alpha255 + 127) >> 8;
+    const g = (dg * inv + sg * alpha255 + 127) >> 8;
+    const b = (db * inv + sb * alpha255 + 127) >> 8;
+    return ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
+}
+
 const FALLBACK_TERRITORY_32 = packRGBA32(255, 200, 100, 255);
 const MINI_OUTSIDE_32 = packRGBA32(20, 35, 55, 0);
-const MINI_EMPTY_32 = packRGBA32(248, 242, 226, 225);
+const MINI_EMPTY_32 = packRGBA32(242, 252, 250, 232);
+const MINI_BORDER_32 = packRGBA32(58, 128, 224, 240);
 const MINI_FALLBACK_32 = packRGBA32(255, 255, 255, 255);
 
 /**
- * Renders the entire circular arena floor + all players' territories in ONE single draw call
- * using a dynamically-updated Texture2D with:
- * - Dirty-rect partial CPU rasterization & partial GPU sub-texture uploads (avoids 4MB full uploads!)
- * - Flat Uint32Array color LUTs & O(1) column bevel sweep (zero GC, zero Map.get inside pixel loops)
- * - Smooth organic corner-rounded boundaries, 3D southern bevel skirts & procedural fruit patterns
- * - Throttled 128x128 minimap Texture2D snapshot.
+ * Paper.io 2-grade Territory Renderer:
+ * - Bilinear iso-contour sampling + 1.5px anti-aliased boundary blending eliminates blocky grid jaggies
+ * - Subtle coastal Wall-Boost zone highlight along arena rim shows players the fast-surf strip visually
+ * - Supports arbitrary shaped islands (Circle, Starfruit, Crescent, Twin Lagoon) & Teams mode
+ * - Dirty-rect partial CPU rasterization + partial GPU sub-texture uploads (copyBuffersToTexture)
+ * - Dynamic Graphics Quality resolution switching (1024 High / 768 Balanced / 512 Lite)
  */
 export class TerritoryRenderer {
     public readonly node: Node;
     public readonly texture: Texture2D;
     public readonly minimapTexture: Texture2D;
 
-    private readonly _config: IGameConfig;
-    private readonly _texSize: number;
+    private _config: IGameConfig;
+    private _texSize: number;
     private readonly _miniSize: number;
-    private readonly _rgba: Uint8Array;
-    private readonly _rgba32: Uint32Array;
-    private readonly _baseFloor32: Uint32Array;
+    private _rgba!: Uint8Array;
+    private _rgba32!: Uint32Array;
+    private _baseFloor32!: Uint32Array;
+    private _wallBoostFloor32!: Uint32Array;
     private readonly _miniRgba: Uint8Array;
     private readonly _miniRgba32: Uint32Array;
-    private readonly _ownerSample: Uint8Array;
-    private readonly _colBevelOwner: Uint8Array;
-    private readonly _colBevelRem: Uint8Array;
+    private _ownerSample!: Uint8Array;
+    private _edgeCov!: Uint8Array;
+    private _colBevelOwner!: Uint8Array;
+    private _colBevelRem!: Uint8Array;
 
-    // Precomputed pixel-to-grid lookup tables (eliminates per-pixel divisions & modulos)
-    private readonly _pxToGx: Uint16Array;
-    private readonly _pxDx: Int8Array;
-    private readonly _pxCx: Float32Array;
-    private readonly _pxMod: Uint8Array;
+    // Precomputed bilinear pixel-to-grid sampling tables
+    private _pxG0!: Uint16Array;
+    private _pxG1!: Uint16Array;
+    private _pxT!: Float32Array;
+    private _pxMod!: Uint8Array;
     private readonly _miniToGx: Uint16Array;
 
-    // Flat per-owner palette LUTs indexed by contestant id (0..255)
+    // Flat per-owner palette LUTs indexed by territoryOwnerId (0..255)
     private readonly _hasTheme: Uint8Array = new Uint8Array(256);
     private readonly _colBase32: Uint32Array = new Uint32Array(256);
     private readonly _colBevel32: Uint32Array = new Uint32Array(256);
@@ -72,55 +104,25 @@ export class TerritoryRenderer {
     private _minimapDirty: boolean = true;
     private _minimapCooldown: number = 0;
 
-    private readonly _mesh: Mesh;
+    private _mesh: Mesh;
+    private readonly _mr: MeshRenderer;
     private readonly _material: Material;
     private readonly _patternMasks: Record<TerritoryPatternType, Uint8Array>;
+    private _currentShape: ArenaShapeId;
+    private _currentRadiusWorld: number;
 
     constructor(parent: Node, config: IGameConfig) {
         this._config = config;
         this._texSize = config.TEXTURE_RES;
         this._miniSize = config.MINIMAP_RES;
-        const T = this._texSize;
+        this._currentShape = config.ARENA_SHAPE || 'circle';
+        this._currentRadiusWorld = config.ARENA_RADIUS_WORLD;
+
         const M = this._miniSize;
         const G = config.GRID_SIZE;
-
-        this._rgba = new Uint8Array(T * T * 4);
-        this._rgba32 = new Uint32Array(this._rgba.buffer);
-        this._baseFloor32 = new Uint32Array(T * T);
         this._miniRgba = new Uint8Array(M * M * 4);
         this._miniRgba32 = new Uint32Array(this._miniRgba.buffer);
-        this._ownerSample = new Uint8Array(T * T);
-        this._colBevelOwner = new Uint8Array(T);
-        this._colBevelRem = new Uint8Array(T);
         this._patternMasks = this._buildPatternMasks();
-
-        // Pre-bake warm creamy cutting-board arena floor with subtle soft grid lines
-        const gridLine32 = packRGBA32(240, 228, 204, 255);
-        const floorFill32 = packRGBA32(255, 249, 236, 255);
-        for (let py = 0; py < T; py++) {
-            const isGridY = (py & 15) === 0;
-            const row = py * T;
-            for (let px = 0; px < T; px++) {
-                this._baseFloor32[row + px] = isGridY || (px & 15) === 0 ? gridLine32 : floorFill32;
-            }
-        }
-
-        // Precompute pixel-to-grid sampling tables for corner rounding & pattern tiling
-        this._pxToGx = new Uint16Array(T);
-        this._pxDx = new Int8Array(T);
-        this._pxCx = new Float32Array(T);
-        this._pxMod = new Uint8Array(T);
-        const scale = G / T;
-        for (let p = 0; p < T; p++) {
-            const f = (p + 0.5) * scale;
-            const g = Math.min(G - 1, f | 0);
-            const l = f - g;
-            this._pxToGx[p] = g;
-            const d = l < 0.42 ? -1 : l > 0.58 ? 1 : 0;
-            this._pxDx[p] = d;
-            this._pxCx[p] = d < 0 ? l : d > 0 ? 1 - l : 10;
-            this._pxMod[p] = p % PATTERN_TILE;
-        }
 
         this._miniToGx = new Uint16Array(M);
         const miniScale = G / M;
@@ -138,17 +140,10 @@ export class TerritoryRenderer {
         this._copyRegion.texOffset.z = 0;
         this._copyRegion.texExtent.depth = 1;
 
-        // Main arena texture
         this.texture = new Texture2D();
         this.texture.setFilters(Texture2D.Filter.LINEAR, Texture2D.Filter.LINEAR);
         this.texture.setWrapMode(Texture2D.WrapMode.CLAMP_TO_EDGE, Texture2D.WrapMode.CLAMP_TO_EDGE);
-        this.texture.reset({
-            width: T,
-            height: T,
-            format: Texture2D.PixelFormat.RGBA8888,
-        });
 
-        // Minimap texture
         this.minimapTexture = new Texture2D();
         this.minimapTexture.setFilters(Texture2D.Filter.LINEAR, Texture2D.Filter.LINEAR);
         this.minimapTexture.setWrapMode(Texture2D.WrapMode.CLAMP_TO_EDGE, Texture2D.WrapMode.CLAMP_TO_EDGE);
@@ -158,8 +153,14 @@ export class TerritoryRenderer {
             format: Texture2D.PixelFormat.RGBA8888,
         });
 
-        // Build crisp circular 3D disk mesh so arena perimeter is geometrically smooth
-        this._mesh = this._createCircularArenaMesh(config.ARENA_RADIUS_WORLD, config.WORLD_SIZE, 96);
+        this._allocateTextureBuffers(this._texSize);
+
+        this._mesh = this._createShapedArenaMesh(
+            this._currentShape,
+            config.ARENA_RADIUS_WORLD,
+            config.WORLD_SIZE,
+            96
+        );
 
         this._material = new Material();
         this._material.initialize({
@@ -171,19 +172,91 @@ export class TerritoryRenderer {
 
         this.node = new Node('TerritoryArenaDisk');
         this.node.setPosition(0, 0.0, 0);
-        const mr = this.node.addComponent(MeshRenderer);
-        mr.mesh = this._mesh;
-        mr.setMaterial(this._material, 0);
+        this._mr = this.node.addComponent(MeshRenderer);
+        this._mr.mesh = this._mesh;
+        this._mr.setMaterial(this._material, 0);
         parent.addChild(this.node);
+    }
+
+    public applyConfig(config: IGameConfig): void {
+        this._config = config;
+        const shape = config.ARENA_SHAPE || 'circle';
+        if (config.TEXTURE_RES !== this._texSize) {
+            this._texSize = config.TEXTURE_RES;
+            this._allocateTextureBuffers(this._texSize);
+            this._material.setProperty('mainTexture', this.texture);
+        }
+        if (shape !== this._currentShape || Math.abs(config.ARENA_RADIUS_WORLD - this._currentRadiusWorld) > 1e-3) {
+            this._currentShape = shape;
+            this._currentRadiusWorld = config.ARENA_RADIUS_WORLD;
+            const prevMesh = this._mesh;
+            this._mesh = this._createShapedArenaMesh(shape, config.ARENA_RADIUS_WORLD, config.WORLD_SIZE, 96);
+            this._mr.mesh = this._mesh;
+            prevMesh.destroy();
+        }
+        this._hasFullUploaded = false;
+        this._minimapDirty = true;
+        this._minimapCooldown = 0;
+    }
+
+    private _allocateTextureBuffers(T: number): void {
+        const G = this._config.GRID_SIZE;
+        this._rgba = new Uint8Array(T * T * 4);
+        this._rgba32 = new Uint32Array(this._rgba.buffer);
+        this._baseFloor32 = new Uint32Array(T * T);
+        this._wallBoostFloor32 = new Uint32Array(T * T);
+        this._ownerSample = new Uint8Array(T * T);
+        this._edgeCov = new Uint8Array(T * T);
+        this._colBevelOwner = new Uint8Array(T);
+        this._colBevelRem = new Uint8Array(T);
+        this._hasFullUploaded = false;
+
+        // Clean Paper.io 2 bright mint-white cutting board + subtle luminous aqua coastal wall-boost lane
+        const gridLine32 = packRGBA32(226, 244, 240, 255);
+        const floorFill32 = packRGBA32(244, 253, 250, 255);
+        const boostLine32 = packRGBA32(198, 238, 248, 255);
+        const boostFill32 = packRGBA32(220, 248, 255, 255);
+        for (let py = 0; py < T; py++) {
+            const isGridY = (py & 15) === 0;
+            const row = py * T;
+            for (let px = 0; px < T; px++) {
+                const isGrid = isGridY || (px & 15) === 0;
+                this._baseFloor32[row + px] = isGrid ? gridLine32 : floorFill32;
+                this._wallBoostFloor32[row + px] = isGrid ? boostLine32 : boostFill32;
+            }
+        }
+
+        // Precompute bilinear pixel-to-grid coordinates
+        this._pxG0 = new Uint16Array(T);
+        this._pxG1 = new Uint16Array(T);
+        this._pxT = new Float32Array(T);
+        this._pxMod = new Uint8Array(T);
+        const scale = G / T;
+        for (let p = 0; p < T; p++) {
+            const fc = (p + 0.5) * scale - 0.5;
+            const g0 = fc < 0 ? 0 : fc >= G - 1 ? G - 1 : fc | 0;
+            const g1 = g0 + 1 < G ? g0 + 1 : G - 1;
+            const t = fc < 0 ? 0 : fc >= G - 1 ? 0 : fc - g0;
+            this._pxG0[p] = g0;
+            this._pxG1[p] = g1;
+            this._pxT[p] = t;
+            this._pxMod[p] = p % PATTERN_TILE;
+        }
+
+        this.texture.reset({
+            width: T,
+            height: T,
+            format: Texture2D.PixelFormat.RGBA8888,
+        });
     }
 
     public syncThemes(contestants: readonly ContestantState[], grid?: TerritoryGrid): boolean {
         let paletteChangedWithCells = false;
         for (let i = 0; i < contestants.length; i++) {
             const c = contestants[i];
-            const id = c.id;
+            const id = c.territoryOwnerId;
             if (id <= 0 || id >= 255) continue;
-            const theme = c.theme;
+            const theme = c.territoryTheme;
             if (this._hasTheme[id] === 1 && this._themeIdByOwner[id] === theme.id) {
                 continue;
             }
@@ -199,9 +272,9 @@ export class TerritoryRenderer {
             this._colBase32[id] = packRGBA32(tc.r, tc.g, tc.b, 255);
             this._colBevel32[id] = packRGBA32(bc.r, bc.g, bc.b, 255);
             this._colRim32[id] = packRGBA32(
-                Math.min(255, tc.r + 28),
-                Math.min(255, tc.g + 28),
-                Math.min(255, tc.b + 28),
+                Math.min(255, tc.r + 24),
+                Math.min(255, tc.g + 24),
+                Math.min(255, tc.b + 24),
                 255
             );
             this._colPat1_32[id] = packRGBA32(pc.r, pc.g, pc.b, 255);
@@ -258,61 +331,123 @@ export class TerritoryRenderer {
         const T = this._texSize;
         const G = grid.size;
         const owner = grid.ownerGrid;
+        const wallDist = grid.wallDistGrid;
+        const wallBoostCells = grid.config.WALL_BOOST_CELLS;
         const sample = this._ownerSample;
+        const edgeCov = this._edgeCov;
         const rgba32 = this._rgba32;
         const baseFloor32 = this._baseFloor32;
-        const pxToGx = this._pxToGx;
-        const pxDx = this._pxDx;
-        const pxCx = this._pxCx;
+        const wallBoostFloor32 = this._wallBoostFloor32;
+        const pxG0 = this._pxG0;
+        const pxG1 = this._pxG1;
+        const pxT = this._pxT;
         const pxMod = this._pxMod;
         const scale = G / T;
 
-        const pMinX = forceFullUpload ? 0 : Math.max(0, Math.floor((gMinX - 1) / scale));
-        const pMaxX = forceFullUpload ? T - 1 : Math.min(T - 1, Math.ceil((gMaxX + 2) / scale));
-        const pMinY = forceFullUpload ? 0 : Math.max(0, Math.floor((gMinZ - 1) / scale));
-        const pMaxY = forceFullUpload ? T - 1 : Math.min(T - 1, Math.ceil((gMaxZ + 2) / scale));
+        const pMinX = forceFullUpload ? 0 : Math.max(0, Math.floor((gMinX - 2) / scale));
+        const pMaxX = forceFullUpload ? T - 1 : Math.min(T - 1, Math.ceil((gMaxX + 3) / scale));
+        const pMinY = forceFullUpload ? 0 : Math.max(0, Math.floor((gMinZ - 2) / scale));
+        const pMaxY = forceFullUpload ? T - 1 : Math.min(T - 1, Math.ceil((gMaxZ + 3) / scale));
 
-        // Pass 1: Sample logical grid into texture resolution with smooth organic corner rounding
+        // Pass 1: Smooth bilinear iso-contour sampling + sub-pixel anti-aliasing coverage
         const sMinX = forceFullUpload ? 0 : Math.max(0, pMinX - 4);
         const sMaxX = forceFullUpload ? T - 1 : Math.min(T - 1, pMaxX + 4);
         const sMinY = forceFullUpload ? 0 : Math.max(0, pMinY - 4);
-        const sMaxY = forceFullUpload ? T - 1 : Math.min(T - 1, pMaxY + 4);
+        const sMaxY = forceFullUpload ? T - 1 : Math.min(T - 1, pMaxY + BEVEL_PX + 4);
 
         for (let py = sMinY; py <= sMaxY; py++) {
-            const gz = pxToGx[py];
-            const dz = pxDx[py];
-            const cz = pxCx[py];
+            const gz0 = pxG0[py];
+            const gz1 = pxG1[py];
+            const ty = pxT[py];
+            const ity = 1 - ty;
+            const row0 = gz0 * G;
+            const row1 = gz1 * G;
             const rowOut = py * T;
-            const rowGrid = gz * G;
-            const nz = gz + dz;
-            const rowNGrid = dz !== 0 && nz >= 0 && nz < G ? nz * G : -1;
 
             for (let px = sMinX; px <= sMaxX; px++) {
-                const gx = pxToGx[px];
-                let id = owner[rowGrid + gx];
+                const gx0 = pxG0[px];
+                const gx1 = pxG1[px];
+                const a = owner[row0 + gx0];
+                const b = owner[row0 + gx1];
+                const c = owner[row1 + gx0];
+                const d = owner[row1 + gx1];
+                const outIdx = rowOut + px;
 
-                // Organic corner smoothing: round convex/concave 90° grid corners
-                if (id !== CELL_OUTSIDE && rowNGrid >= 0) {
-                    const dx = pxDx[px];
-                    if (dx !== 0 && pxCx[px] + cz < 0.46) {
-                        const nx = gx + dx;
-                        if (nx >= 0 && nx < G) {
-                            const hId = owner[rowGrid + nx];
-                            if (hId !== id && hId !== CELL_OUTSIDE && hId === owner[rowNGrid + gx]) {
-                                id = hId;
-                            }
-                        }
+                // Fast path: 95%+ of pixels sit inside uniform regions -> zero interpolation math
+                if (a === b && a === c && a === d) {
+                    sample[outIdx] = a;
+                    edgeCov[outIdx] = a > 0 && a !== CELL_OUTSIDE ? 255 : 0;
+                    continue;
+                }
+
+                // Boundary pixel: compute exact bilinear weights across the 4 neighboring grid cells
+                const tx = pxT[px];
+                const itx = 1 - tx;
+                const wA = itx * ity;
+                const wB = tx * ity;
+                const wC = itx * ty;
+                const wD = tx * ty;
+
+                // Accumulate weights for up to 4 candidate ids (treat CELL_OUTSIDE as empty for contour smoothing)
+                const ca = a === CELL_OUTSIDE ? 0 : a;
+                const cb = b === CELL_OUTSIDE ? 0 : b;
+                const cc = c === CELL_OUTSIDE ? 0 : c;
+                const cd = d === CELL_OUTSIDE ? 0 : d;
+
+                let bestId = 0;
+                let bestW = 0;
+
+                if (ca > 0) {
+                    let w = wA;
+                    if (cb === ca) w += wB;
+                    if (cc === ca) w += wC;
+                    if (cd === ca) w += wD;
+                    if (w > bestW) {
+                        bestW = w;
+                        bestId = ca;
                     }
                 }
-                sample[rowOut + px] = id;
+                if (cb > 0 && cb !== ca) {
+                    let w = wB;
+                    if (cc === cb) w += wC;
+                    if (cd === cb) w += wD;
+                    if (w > bestW) {
+                        bestW = w;
+                        bestId = cb;
+                    }
+                }
+                if (cc > 0 && cc !== ca && cc !== cb) {
+                    let w = wC;
+                    if (cd === cc) w += wD;
+                    if (w > bestW) {
+                        bestW = w;
+                        bestId = cc;
+                    }
+                }
+                if (cd > 0 && cd !== ca && cd !== cb && cd !== cc) {
+                    if (wD > bestW) {
+                        bestW = wD;
+                        bestId = cd;
+                    }
+                }
+
+                // Smooth 1.5px anti-aliased transition across the 0.50 iso-contour
+                if (bestId > 0 && bestW > 0.34) {
+                    sample[outIdx] = bestId;
+                    const cov = bestW >= 0.66 ? 255 : ((bestW - 0.34) * (255 / 0.32)) | 0;
+                    edgeCov[outIdx] = cov > 255 ? 255 : cov < 0 ? 0 : cov;
+                } else {
+                    sample[outIdx] = CELL_EMPTY;
+                    edgeCov[outIdx] = 0;
+                }
             }
         }
 
-        // Pass 2: Paint pre-baked floor + O(1) column southern bevel + rim highlights + fruit patterns
+        // Pass 2: Paint Paper.io 2 floor + Wall-Boost lane + soft southern bevel + anti-aliased territory
         const rMinX = forceFullUpload ? 0 : Math.max(0, pMinX - 2);
         const rMaxX = forceFullUpload ? T - 1 : Math.min(T - 1, pMaxX + 2);
         const rMinY = forceFullUpload ? 0 : Math.max(0, pMinY - 2);
-        const rMaxY = forceFullUpload ? T - 1 : Math.min(T - 1, pMaxY + BEVEL_PX);
+        const rMaxY = forceFullUpload ? T - 1 : Math.min(T - 1, pMaxY + BEVEL_PX + 2);
 
         const colBevelOwner = this._colBevelOwner;
         const colBevelRem = this._colBevelRem;
@@ -324,15 +459,15 @@ export class TerritoryRenderer {
         const colPat2_32 = this._colPat2_32;
         const patMaskById = this._patMaskById;
 
-        // Seed column bevel state from up to BEVEL_PX rows immediately above rMinY
         for (let px = rMinX; px <= rMaxX; px++) {
             let bo = 0;
             let rem = 0;
             for (let dy = 1; dy <= BEVEL_PX; dy++) {
                 const sy = rMinY - dy;
                 if (sy < 0) break;
-                const above = sample[sy * T + px];
-                if (above > 0 && above !== CELL_OUTSIDE) {
+                const sIdx = sy * T + px;
+                const above = sample[sIdx];
+                if (above > 0 && above !== CELL_OUTSIDE && edgeCov[sIdx] >= 128) {
                     bo = above;
                     rem = BEVEL_PX - dy + 1;
                     break;
@@ -345,47 +480,76 @@ export class TerritoryRenderer {
         for (let py = rMinY; py <= rMaxY; py++) {
             const row = py * T;
             const tileRow = pxMod[py] * PATTERN_TILE;
+            const gridRow = pxG0[py] * G;
             const southRow = py + 2 < T ? (py + 2) * T : -1;
             const northRow = py - 2 >= 0 ? (py - 2) * T : -1;
 
             for (let px = rMinX; px <= rMaxX; px++) {
                 const idx = row + px;
                 const id = sample[idx];
+                const cov = edgeCov[idx];
 
-                if (id === CELL_EMPTY || id === CELL_OUTSIDE) {
-                    const rem = colBevelRem[px];
-                    if (rem > 0) {
-                        colBevelRem[px] = rem - 1;
-                        const bo = colBevelOwner[px];
-                        rgba32[idx] = hasTheme[bo] === 1 ? colBevel32[bo] : baseFloor32[idx];
+                const wDist = wallDist[gridRow + pxG0[px]];
+                const floorCol =
+                    wDist > 0 && wDist <= wallBoostCells ? wallBoostFloor32[idx] : baseFloor32[idx];
+
+                const prevRem = colBevelRem[px];
+                const prevBo = colBevelOwner[px];
+
+                if (id === CELL_EMPTY || id === CELL_OUTSIDE || cov === 0) {
+                    if (prevRem > 0) {
+                        colBevelRem[px] = prevRem - 1;
+                        if (hasTheme[prevBo] === 1) {
+                            // Soft bottom bevel fade for clean 3D slab depth
+                            const bevelAlpha = prevRem === 1 ? 155 : 235;
+                            rgba32[idx] = blendRGBA32(floorCol, colBevel32[prevBo], bevelAlpha);
+                        } else {
+                            rgba32[idx] = floorCol;
+                        }
                     } else {
-                        rgba32[idx] = baseFloor32[idx];
+                        rgba32[idx] = floorCol;
                     }
                     continue;
                 }
 
-                colBevelOwner[px] = id;
-                colBevelRem[px] = BEVEL_PX;
-
+                let terrCol: number;
                 if (hasTheme[id] !== 1) {
-                    rgba32[idx] = FALLBACK_TERRITORY_32;
-                    continue;
+                    terrCol = FALLBACK_TERRITORY_32;
+                } else {
+                    const southId = southRow >= 0 ? sample[southRow + px] : CELL_EMPTY;
+                    if (southId !== id && southId !== CELL_OUTSIDE && southId > 0) {
+                        terrCol = colBevel32[id];
+                    } else {
+                        const northId = northRow >= 0 ? sample[northRow + px] : CELL_EMPTY;
+                        const westId = px >= 2 ? sample[idx - 2] : CELL_EMPTY;
+                        const eastId = px + 2 < T ? sample[idx + 2] : CELL_EMPTY;
+                        if (northId !== id || westId !== id || eastId !== id) {
+                            terrCol = colRim32[id];
+                        } else {
+                            const mask = patMaskById[id];
+                            const pat = mask ? mask[tileRow + pxMod[px]] : 0;
+                            terrCol = pat === 0 ? colBase32[id] : pat === 1 ? colPat1_32[id] : colPat2_32[id];
+                        }
+                    }
                 }
 
-                const southId = southRow >= 0 ? sample[southRow + px] : CELL_EMPTY;
-                if (southId !== id && southId !== CELL_OUTSIDE && southId > 0) {
-                    rgba32[idx] = colBevel32[id];
-                } else {
-                    const northId = northRow >= 0 ? sample[northRow + px] : CELL_EMPTY;
-                    const westId = px >= 2 ? sample[idx - 2] : CELL_EMPTY;
-                    const eastId = px + 2 < T ? sample[idx + 2] : CELL_EMPTY;
-                    if (northId !== id || westId !== id || eastId !== id) {
-                        rgba32[idx] = colRim32[id];
-                    } else {
-                        const mask = patMaskById[id];
-                        const pat = mask ? mask[tileRow + pxMod[px]] : 0;
-                        rgba32[idx] = pat === 0 ? colBase32[id] : pat === 1 ? colPat1_32[id] : colPat2_32[id];
+                if (cov < 255) {
+                    let underCol = floorCol;
+                    if (prevRem > 0 && hasTheme[prevBo] === 1) {
+                        const bevelAlpha = prevRem === 1 ? 155 : 235;
+                        underCol = blendRGBA32(floorCol, colBevel32[prevBo], bevelAlpha);
                     }
+                    rgba32[idx] = blendRGBA32(underCol, terrCol, cov);
+                } else {
+                    rgba32[idx] = terrCol;
+                }
+
+                // Update bevel state strictly for rows below `py` (matches column preload 100%)
+                if (cov >= 128) {
+                    colBevelOwner[px] = id;
+                    colBevelRem[px] = BEVEL_PX;
+                } else if (prevRem > 0) {
+                    colBevelRem[px] = prevRem - 1;
                 }
             }
         }
@@ -436,6 +600,7 @@ export class TerritoryRenderer {
         const M = this._miniSize;
         const G = grid.size;
         const owner = grid.ownerGrid;
+        const wallDist = grid.wallDistGrid;
         const rgba32 = this._miniRgba32;
         const miniToGx = this._miniToGx;
         const hasTheme = this._hasTheme;
@@ -445,9 +610,13 @@ export class TerritoryRenderer {
             const rowG = miniToGx[py] * G;
             const rowM = py * M;
             for (let px = 0; px < M; px++) {
-                const id = owner[rowG + miniToGx[px]];
+                const gIdx = rowG + miniToGx[px];
+                const id = owner[gIdx];
                 if (id === CELL_OUTSIDE) {
                     rgba32[rowM + px] = MINI_OUTSIDE_32;
+                } else if (wallDist[gIdx] <= 2) {
+                    // Crisp blue shoreline outline on shaped minimap (Paper.io 2 style!)
+                    rgba32[rowM + px] = MINI_BORDER_32;
                 } else if (id === CELL_EMPTY) {
                     rgba32[rowM + px] = MINI_EMPTY_32;
                 } else {
@@ -458,14 +627,6 @@ export class TerritoryRenderer {
         this.minimapTexture.uploadData(this._miniRgba);
     }
 
-    /**
-     * Precomputes crisp 24x24 tileable fruit pattern masks matching the Fruit.io Moodboard:
-     * - seeds (Strawberry): staggered teardrop/oval golden seeds
-     * - citrus / lemon (Orange/Lemon): soft sliced citrus ring + radial spokes
-     * - melon (Watermelon/Kiwi): subtle lighter stripe + dark oval seeds
-     * - dots / berry (Grape/Blueberry): playful glossy round polka dots
-     * - diamond (Pineapple): woven pineapple lattice + golden center
-     */
     private _buildPatternMasks(): Record<TerritoryPatternType, Uint8Array> {
         const S = PATTERN_TILE;
         const make = (fn: (x: number, y: number) => number): Uint8Array => {
@@ -556,20 +717,31 @@ export class TerritoryRenderer {
         };
     }
 
-    private _createCircularArenaMesh(radius: number, worldSize: number, segments: number): Mesh {
-        const positions: number[] = [0, 0, 0];
+    /**
+     * Builds a crisp star-triangulated XZ mesh matching any ArenaShapeId perimeter seamlessly!
+     */
+    private _createShapedArenaMesh(
+        shape: ArenaShapeId,
+        radius: number,
+        worldSize: number,
+        segments: number
+    ): Mesh {
+        const meta = getArenaShapeMeta(shape);
+        const cx = meta.starCenterX * radius;
+        const cz = meta.starCenterZ * radius;
+        const invW = 1 / worldSize;
+
+        const positions: number[] = [cx, 0, cz];
         const normals: number[] = [0, 1, 0];
-        const uvs: number[] = [0.5, 0.5];
+        const uvs: number[] = [cx * invW + 0.5, cz * invW + 0.5];
         const indices: number[] = [];
 
-        const invW = 1 / worldSize;
+        const boundary = sampleArenaBoundaryPoints(shape, radius, segments);
         for (let i = 0; i <= segments; i++) {
-            const theta = (i / segments) * Math.PI * 2;
-            const wx = Math.cos(theta) * radius;
-            const wz = Math.sin(theta) * radius;
-            positions.push(wx, 0, wz);
+            const pt = boundary[i % segments];
+            positions.push(pt.x, 0, pt.z);
             normals.push(0, 1, 0);
-            uvs.push(wx * invW + 0.5, wz * invW + 0.5);
+            uvs.push(pt.x * invW + 0.5, pt.z * invW + 0.5);
         }
 
         // Right-handed +Y upward winding: center(0) -> v(i+1) -> v(i)

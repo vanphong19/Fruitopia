@@ -1,5 +1,6 @@
 import { Color, Material, Mesh, MeshRenderer, Node, gfx, primitives, utils } from 'cc';
 import { RGB } from '../config/FruitCatalog';
+import { GraphicsQuality } from '../data/PlayerProgressStore';
 
 interface ParticleItem {
     node: Node;
@@ -31,17 +32,17 @@ const VFX_CULL_HALF_X = 26;
 const VFX_CULL_NORTH_Z = -24;
 const VFX_CULL_SOUTH_Z = 15;
 const WHITE_RGB: RGB = { r: 255, g: 255, b: 255 };
+const GOLD_SPARK_RGB: RGB = { r: 255, g: 242, b: 120 };
+const AQUA_SPARK_RGB: RGB = { r: 108, g: 240, b: 255 };
 const CLOUD_RGB: RGB = { r: 255, g: 252, b: 248 };
 
 /**
- * Lightweight pooled 3D VFX matching the Fruit.io Moodboard minimalist effects:
- * - Spawn glow ring
- * - Capture juice droplet splash
+ * Lightweight pooled 3D VFX for Fruitopia 2.0:
+ * - Capture Sparkle Wave + juice droplet splash (inspired by Paper.io 2 sparkle highlight!)
+ * - Wall-Boost turbo sparks trailing behind wall-surfing characters
+ * - Orb Pickup / Shield Block celebratory bursts
  * - Elimination puff cloud + fruit burst
- * Optimizations:
- * - Offscreen camera-bounds culling skips VFX for distant bot events
- * - Opaque unlit droplet spheres (zero alpha-sort overhead) with compact geometry
- * - Round-robin slot cursor + reused scratch Color (zero GC allocations)
+ * Respects GraphicsQuality (`high` / `balanced` / `lite`) and offscreen camera culling.
  */
 export class VfxManager {
     public readonly root: Node;
@@ -56,6 +57,7 @@ export class VfxManager {
     private _camX: number = 0;
     private _camZ: number = 0;
     private _hasCamFocus: boolean = false;
+    private _densityScale: number = 1.0;
 
     constructor(parent: Node) {
         this.root = new Node('VfxPoolRoot');
@@ -64,8 +66,7 @@ export class VfxManager {
         this._sphereMesh = utils.MeshUtils.createMesh(primitives.sphere(0.24, { segments: 7 }));
         this._ringMesh = this._createRingMesh(0.72, 1.0, 20);
 
-        // Pre-allocate 36 pooled opaque droplet/puff spheres
-        for (let i = 0; i < 36; i++) {
+        for (let i = 0; i < 42; i++) {
             const node = new Node(`VfxSphere_${i}`);
             const mr = node.addComponent(MeshRenderer);
             mr.mesh = this._sphereMesh;
@@ -94,8 +95,7 @@ export class VfxManager {
             });
         }
 
-        // Pre-allocate 6 pooled ground glow rings (spawn & capture pulses)
-        for (let i = 0; i < 6; i++) {
+        for (let i = 0; i < 8; i++) {
             const node = new Node(`VfxRing_${i}`);
             const mr = node.addComponent(MeshRenderer);
             mr.mesh = this._ringMesh;
@@ -115,6 +115,10 @@ export class VfxManager {
                 maxScale: 4.0,
             });
         }
+    }
+
+    public setQuality(quality: GraphicsQuality): void {
+        this._densityScale = quality === 'lite' ? 0.5 : quality === 'balanced' ? 0.78 : 1.0;
     }
 
     public setCameraFocus(x: number, z: number): void {
@@ -164,8 +168,8 @@ export class VfxManager {
         if (!this._isVisible(x, z)) return;
         const ring = this._acquireRing();
         ring.active = true;
-        ring.life = 0.52;
-        ring.maxLife = 0.52;
+        ring.life = 0.5;
+        ring.maxLife = 0.5;
         ring.maxScale = maxScale;
         ring.node.active = true;
         ring.node.setPosition(x, 0.12, z);
@@ -176,22 +180,68 @@ export class VfxManager {
 
     public spawnCaptureSplash(x: number, z: number, color: RGB, intensity: number = 1.0): void {
         if (!this._isVisible(x, z)) return;
-        this.spawnGlowRing(x, z, color, 2.5 + Math.min(2.2, intensity * 1.3));
-        const count = Math.min(10, Math.max(5, Math.round(5 + intensity * 2.5)));
+        this.spawnGlowRing(x, z, color, 2.5 + Math.min(2.6, intensity * 1.4));
+        if (intensity >= 0.4) {
+            // Secondary bright white sparkle pulse mimicking Paper.io 2's glossy capture shimmer
+            this.spawnGlowRing(x, z, WHITE_RGB, 2.0 + Math.min(2.2, intensity * 1.1));
+        }
+        const rawCount = Math.min(12, Math.max(5, Math.round(5 + intensity * 2.8)));
+        const count = Math.max(3, Math.round(rawCount * this._densityScale));
         for (let i = 0; i < count; i++) {
             const ang = (i / count) * Math.PI * 2 + Math.random() * 0.4;
-            const spd = 2.0 + Math.random() * 3.5;
+            const spd = 2.0 + Math.random() * 3.8;
+            const sparkle = i % 3 === 0;
             this._spawnParticle(
                 x,
-                0.3,
+                0.32,
                 z,
                 Math.cos(ang) * spd,
-                4.0 + Math.random() * 3.0,
+                sparkle ? 5.2 + Math.random() * 2.5 : 3.8 + Math.random() * 2.8,
                 Math.sin(ang) * spd,
-                i % 3 === 0 ? WHITE_RGB : color,
-                0.7 + Math.random() * 0.48,
-                0.45 + Math.random() * 0.2,
-                16
+                sparkle ? (i % 2 === 0 ? WHITE_RGB : GOLD_SPARK_RGB) : color,
+                sparkle ? 0.55 + Math.random() * 0.35 : 0.72 + Math.random() * 0.45,
+                0.46 + Math.random() * 0.22,
+                sparkle ? 12 : 16
+            );
+        }
+    }
+
+    public spawnWallSpark(x: number, z: number, headingAngle: number): void {
+        if (!this._isVisible(x, z)) return;
+        const back = headingAngle + Math.PI + (Math.random() - 0.5) * 0.7;
+        const spd = 1.8 + Math.random() * 2.4;
+        this._spawnParticle(
+            x,
+            0.22,
+            z,
+            Math.cos(back) * spd,
+            1.6 + Math.random() * 1.4,
+            Math.sin(back) * spd,
+            Math.random() < 0.55 ? AQUA_SPARK_RGB : GOLD_SPARK_RGB,
+            0.42 + Math.random() * 0.25,
+            0.26 + Math.random() * 0.12,
+            7
+        );
+    }
+
+    public spawnOrbBurst(x: number, z: number, color: RGB): void {
+        if (!this._isVisible(x, z)) return;
+        this.spawnGlowRing(x, z, color, 3.6);
+        const count = Math.max(4, Math.round(10 * this._densityScale));
+        for (let i = 0; i < count; i++) {
+            const ang = (i / count) * Math.PI * 2;
+            const spd = 2.6 + Math.random() * 2.8;
+            this._spawnParticle(
+                x,
+                0.45,
+                z,
+                Math.cos(ang) * spd,
+                4.4 + Math.random() * 2.4,
+                Math.sin(ang) * spd,
+                i % 2 === 0 ? color : WHITE_RGB,
+                0.62,
+                0.44,
+                14
             );
         }
     }
@@ -199,9 +249,10 @@ export class VfxManager {
     public spawnEliminationBurst(x: number, z: number, color: RGB): void {
         if (!this._isVisible(x, z)) return;
         this.spawnGlowRing(x, z, WHITE_RGB, 3.8);
-        for (let i = 0; i < 14; i++) {
-            const ang = (i / 14) * Math.PI * 2 + Math.random() * 0.35;
-            const isCloud = i < 5;
+        const count = Math.max(6, Math.round(14 * this._densityScale));
+        for (let i = 0; i < count; i++) {
+            const ang = (i / count) * Math.PI * 2 + Math.random() * 0.35;
+            const isCloud = i < 4;
             const spd = isCloud ? 1.4 + Math.random() * 1.8 : 3.0 + Math.random() * 4.2;
             this._spawnParticle(
                 x,

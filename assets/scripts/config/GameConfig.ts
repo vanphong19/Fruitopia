@@ -1,9 +1,12 @@
+import { ArenaShapeId } from './ArenaShapes';
+
 export interface IGameConfig {
     readonly GRID_SIZE: number;
     readonly ARENA_RADIUS_CELLS: number;
     readonly CELL_WORLD_SIZE: number;
     readonly WORLD_SIZE: number;
     readonly ARENA_RADIUS_WORLD: number;
+    readonly ARENA_SHAPE: ArenaShapeId;
 
     readonly MOVE_SPEED: number;
     readonly TURN_RATE_RAD: number;
@@ -18,6 +21,19 @@ export interface IGameConfig {
     readonly BOT_RESPAWN_DELAY: number;
     readonly VICTORY_PERCENT: number;
     readonly LETHAL_BOUNDARY: boolean;
+
+    // Fruitopia 2.0: Wall-Edge Speed Boost ("Wall Surfing")
+    readonly WALL_BOOST_CELLS: number;
+    readonly WALL_BOOST_MULTIPLIER: number;
+    readonly WALL_BOOST_RAMP_UP: number;
+    readonly WALL_BOOST_RAMP_DOWN: number;
+
+    // Fruitopia 2.0: Teams & Power-Up Orbs
+    readonly TEAM_COUNT: number;
+    readonly ORBS_ENABLED: boolean;
+    readonly ORB_MAX_COUNT: number;
+    readonly ORB_SPAWN_INTERVAL: number;
+    readonly ORB_PICKUP_RADIUS: number;
 
     readonly CAMERA_FOV: number;
     readonly CAMERA_PITCH_DEG: number;
@@ -39,6 +55,7 @@ export const GameConfig: IGameConfig = {
     CELL_WORLD_SIZE,
     WORLD_SIZE: GRID_SIZE * CELL_WORLD_SIZE,
     ARENA_RADIUS_WORLD: ARENA_RADIUS_CELLS * CELL_WORLD_SIZE,
+    ARENA_SHAPE: 'circle',
 
     MOVE_SPEED: 7.4,
     TURN_RATE_RAD: 5.6,
@@ -53,6 +70,17 @@ export const GameConfig: IGameConfig = {
     BOT_RESPAWN_DELAY: 3.5,
     VICTORY_PERCENT: 95.0,
     LETHAL_BOUNDARY: false,
+
+    WALL_BOOST_CELLS: 8,
+    WALL_BOOST_MULTIPLIER: 1.32,
+    WALL_BOOST_RAMP_UP: 6.5,
+    WALL_BOOST_RAMP_DOWN: 4.0,
+
+    TEAM_COUNT: 0,
+    ORBS_ENABLED: true,
+    ORB_MAX_COUNT: 5,
+    ORB_SPAWN_INTERVAL: 5.0,
+    ORB_PICKUP_RADIUS: 1.05,
 
     CAMERA_FOV: 46,
     CAMERA_PITCH_DEG: 54,

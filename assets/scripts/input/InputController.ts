@@ -10,7 +10,9 @@ import {
     Vec3,
     Widget,
     input,
+    view,
 } from 'cc';
+import { ControlStyle } from '../data/PlayerProgressStore';
 
 export interface JoystickVisualState {
     active: boolean;
@@ -21,10 +23,10 @@ export interface JoystickVisualState {
 }
 
 /**
- * Unified Desktop + Mobile input controller:
- * - Desktop: WASD / Arrow keys (smooth 8-way steering) + Mouse click-and-drag floating joystick
- * - Mobile: Touch floating joystick with 10px deadzone and 58px sliding anchor radius
- * - Also forwards Enter/Space quick-start callbacks when menus are active
+ * Unified Desktop + Mobile input controller for Fruitopia 2.0:
+ * - Desktop: WASD / Arrow keys (smooth 8-way steering) + Mouse drag joystick + Space/Shift Orb skill trigger
+ * - Mobile: Supports both Floating Joystick and Fixed Joystick (configurable in Settings)
+ * - Safe mobile haptics helper (`vibrate`) respecting Settings toggle
  */
 export class InputController {
     public readonly touchLayer: Node;
@@ -44,7 +46,10 @@ export class InputController {
     private _activeTouchId: number | null = null;
     private _dragAngle: number | null = null;
     private _enabledForGameplay: boolean = false;
+    private _controlStyle: ControlStyle = 'floating';
+    private _hapticsEnabled: boolean = true;
     private _onQuickStart: (() => void) | null = null;
+    private _onActivateOrb: (() => void) | null = null;
 
     private static readonly DEADZONE_PX = 10;
     private static readonly KNOB_MAX_RADIUS = 54;
@@ -53,7 +58,6 @@ export class InputController {
     constructor(canvasNode: Node) {
         this._canvasTransform = canvasNode.getComponent(UITransform)!;
 
-        // Full-screen touch catcher placed at bottom of Canvas sibling order so HUD/Menu buttons consume clicks first
         this.touchLayer = new Node('GameplayInputLayer');
         this.touchLayer.layer = Layers.Enum.UI_2D;
         this.touchLayer.addComponent(UITransform);
@@ -83,12 +87,42 @@ export class InputController {
         this._onQuickStart = cb;
     }
 
+    public setOrbActivateHandler(cb: () => void): void {
+        this._onActivateOrb = cb;
+    }
+
+    public setControlStyle(style: ControlStyle): void {
+        this._controlStyle = style;
+        if (this._enabledForGameplay && style === 'fixed') {
+            this._positionFixedJoystick();
+        } else if (!this._activeTouchId) {
+            this.joystick.active = false;
+        }
+    }
+
+    public setHapticsEnabled(enabled: boolean): void {
+        this._hapticsEnabled = enabled;
+    }
+
+    public vibrate(ms: number = 14): void {
+        if (!this._hapticsEnabled) return;
+        try {
+            if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+                navigator.vibrate(ms);
+            }
+        } catch {
+            // Ignore unsupported platforms
+        }
+    }
+
     public setGameplayEnabled(enabled: boolean): void {
         this._enabledForGameplay = enabled;
         if (!enabled) {
             this._activeTouchId = null;
             this._dragAngle = null;
             this.joystick.active = false;
+        } else if (this._controlStyle === 'fixed') {
+            this._positionFixedJoystick();
         }
     }
 
@@ -96,16 +130,16 @@ export class InputController {
         this.hasReceivedGameplayInput = false;
         this._activeTouchId = null;
         this._dragAngle = null;
-        this.joystick.active = false;
+        if (this._controlStyle === 'fixed' && this._enabledForGameplay) {
+            this._positionFixedJoystick();
+        } else {
+            this.joystick.active = false;
+        }
     }
 
-    /**
-     * Returns desired world XZ heading angle (radians) if active keyboard or pointer input exists, else null.
-     */
     public sampleTargetAngle(): number | null {
         if (!this._enabledForGameplay) return null;
 
-        // Priority 1: Held keyboard keys (WASD / Arrows -> smooth 8-way heading on XZ plane)
         let vx = 0;
         let vz = 0;
         if (this._pressedKeys.has(KeyCode.KEY_W) || this._pressedKeys.has(KeyCode.ARROW_UP)) vz -= 1;
@@ -118,7 +152,6 @@ export class InputController {
             return Math.atan2(vz, vx);
         }
 
-        // Priority 2: Active mouse drag / mobile touch floating joystick
         if (this._dragAngle !== null) {
             return this._dragAngle;
         }
@@ -126,8 +159,25 @@ export class InputController {
         return null;
     }
 
+    private _positionFixedJoystick(): void {
+        const vis = view.getVisibleSize();
+        const ch = vis?.height || this._canvasTransform.height || 640;
+        this.joystick.active = true;
+        this.joystick.originX = 0;
+        this.joystick.originY = -ch * 0.3;
+        this.joystick.knobX = 0;
+        this.joystick.knobY = -ch * 0.3;
+    }
+
     private _onKeyDown(evt: EventKeyboard): void {
         this._pressedKeys.add(evt.keyCode);
+        if (
+            this._enabledForGameplay &&
+            (evt.keyCode === KeyCode.SPACE || evt.keyCode === KeyCode.SHIFT_LEFT || evt.keyCode === KeyCode.SHIFT_RIGHT)
+        ) {
+            if (this._onActivateOrb) this._onActivateOrb();
+            return;
+        }
         if (
             !this._enabledForGameplay &&
             (evt.keyCode === KeyCode.ENTER || evt.keyCode === KeyCode.SPACE) &&
@@ -151,40 +201,49 @@ export class InputController {
         if (this._activeTouchId !== null) return;
         this._activeTouchId = evt.getID();
         const local = this._toCanvasLocal(evt.getUILocation());
-        this.joystick.active = true;
-        this.joystick.originX = local.x;
-        this.joystick.originY = local.y;
-        this.joystick.knobX = local.x;
-        this.joystick.knobY = local.y;
+
+        if (this._controlStyle === 'fixed') {
+            this._positionFixedJoystick();
+            this._updateDragFromLocal(local.x, local.y, false);
+        } else {
+            this.joystick.active = true;
+            this.joystick.originX = local.x;
+            this.joystick.originY = local.y;
+            this.joystick.knobX = local.x;
+            this.joystick.knobY = local.y;
+        }
     }
 
     private _onTouchMove(evt: EventTouch): void {
         if (!this._enabledForGameplay) return;
         if (this._activeTouchId !== evt.getID()) return;
-
         const local = this._toCanvasLocal(evt.getUILocation());
-        let dx = local.x - this.joystick.originX;
-        let dyUp = local.y - this.joystick.originY;
+        this._updateDragFromLocal(local.x, local.y, this._controlStyle === 'floating');
+    }
+
+    private _updateDragFromLocal(lx: number, ly: number, allowSlide: boolean): void {
+        let dx = lx - this.joystick.originX;
+        let dyUp = ly - this.joystick.originY;
         const dist = Math.hypot(dx, dyUp);
 
-        if (dist > InputController.SLIDE_RADIUS) {
+        if (allowSlide && dist > InputController.SLIDE_RADIUS) {
             const pull = dist - InputController.SLIDE_RADIUS;
             const nx = dx / dist;
             const ny = dyUp / dist;
             this.joystick.originX += nx * pull;
             this.joystick.originY += ny * pull;
-            dx = local.x - this.joystick.originX;
-            dyUp = local.y - this.joystick.originY;
+            dx = lx - this.joystick.originX;
+            dyUp = ly - this.joystick.originY;
         }
 
-        const clampedDist = Math.min(InputController.KNOB_MAX_RADIUS, Math.hypot(dx, dyUp));
-        if (dist > 1e-4) {
-            this.joystick.knobX = this.joystick.originX + (dx / Math.hypot(dx, dyUp)) * clampedDist;
-            this.joystick.knobY = this.joystick.originY + (dyUp / Math.hypot(dx, dyUp)) * clampedDist;
+        const newDist = Math.hypot(dx, dyUp);
+        const clampedDist = Math.min(InputController.KNOB_MAX_RADIUS, newDist);
+        if (newDist > 1e-4) {
+            this.joystick.knobX = this.joystick.originX + (dx / newDist) * clampedDist;
+            this.joystick.knobY = this.joystick.originY + (dyUp / newDist) * clampedDist;
         }
 
-        if (dist >= InputController.DEADZONE_PX) {
-            // UI +Y is Up (North = -Z in 3D world)
+        if (newDist >= InputController.DEADZONE_PX) {
             this._dragAngle = Math.atan2(-dyUp, dx);
             this.hasReceivedGameplayInput = true;
         }
@@ -194,7 +253,11 @@ export class InputController {
         if (this._activeTouchId !== evt.getID()) return;
         this._activeTouchId = null;
         this._dragAngle = null;
-        this.joystick.active = false;
+        if (this._controlStyle === 'fixed' && this._enabledForGameplay) {
+            this._positionFixedJoystick();
+        } else {
+            this.joystick.active = false;
+        }
     }
 
     public destroy(): void {

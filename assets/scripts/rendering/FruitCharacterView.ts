@@ -16,6 +16,7 @@ import {
 } from 'cc';
 import { FruitTheme } from '../config/FruitCatalog';
 import { ContestantState } from '../core/GameSimulation';
+import { normalizeAngle, shortestAngleDelta } from '../core/MathUtils';
 
 interface ModelFitMetrics {
     scale: number;
@@ -46,6 +47,9 @@ interface CharacterVisualSlot {
     shadowNode: Node;
     chevronNode: Node;
     crownNode: Node;
+    boostAuraNode: Node;
+    shieldBubbleNode: Node;
+    teamRingNode: Node;
     crownBaseY: number;
     hopPhase: number;
     currentBank: number;
@@ -77,8 +81,14 @@ export class FruitCharacterView {
     private readonly _sharedChevronMesh: Mesh;
     private readonly _sharedCrownMesh: Mesh;
     private readonly _sharedFallbackMesh: Mesh;
+    private readonly _sharedAuraRingMesh: Mesh;
+    private readonly _sharedShieldMesh: Mesh;
     private readonly _sharedShadowMat: Material;
     private readonly _sharedCrownMat: Material;
+    private readonly _sharedBoostAuraMat: Material;
+    private readonly _sharedShieldMat: Material;
+    private readonly _sharedTeamRedMat: Material;
+    private readonly _sharedTeamBlueMat: Material;
     private readonly _sharedVertexColorMat: Material;
     private readonly _sharedDefaultLitMat: Material;
 
@@ -103,10 +113,28 @@ export class FruitCharacterView {
             primitives.cone(0.28, 0.38, { radialSegments: 5 })
         );
         this._sharedFallbackMesh = utils.MeshUtils.createMesh(primitives.sphere(0.74, { segments: 14 }));
+        this._sharedAuraRingMesh = this._createRingMesh(0.78, 1.06, 20, 0.055);
+        this._sharedShieldMesh = utils.MeshUtils.createMesh(primitives.sphere(1.06, { segments: 14 }));
 
         this._sharedShadowMat = new Material();
         this._sharedShadowMat.initialize({ effectName: 'builtin-unlit', technique: 1 });
         this._sharedShadowMat.setProperty('mainColor', new Color(26, 22, 36, 95));
+
+        this._sharedBoostAuraMat = new Material();
+        this._sharedBoostAuraMat.initialize({ effectName: 'builtin-unlit', technique: 1 });
+        this._sharedBoostAuraMat.setProperty('mainColor', new Color(82, 236, 255, 195));
+
+        this._sharedShieldMat = new Material();
+        this._sharedShieldMat.initialize({ effectName: 'builtin-unlit', technique: 1 });
+        this._sharedShieldMat.setProperty('mainColor', new Color(96, 232, 255, 82));
+
+        this._sharedTeamRedMat = new Material();
+        this._sharedTeamRedMat.initialize({ effectName: 'builtin-unlit', technique: 1 });
+        this._sharedTeamRedMat.setProperty('mainColor', new Color(248, 68, 102, 205));
+
+        this._sharedTeamBlueMat = new Material();
+        this._sharedTeamBlueMat.initialize({ effectName: 'builtin-unlit', technique: 1 });
+        this._sharedTeamBlueMat.setProperty('mainColor', new Color(46, 152, 252, 205));
 
         this._sharedCrownMat = new Material();
         if (EffectAsset.get('builtin-standard')) {
@@ -178,8 +206,10 @@ export class FruitCharacterView {
         leaderId: number | null,
         dt: number,
         camTargetX?: number,
-        camTargetZ?: number
+        camTargetZ?: number,
+        renderAlpha: number = 1.0
     ): void {
+        const a = renderAlpha < 0 ? 0 : renderAlpha > 1 ? 1 : renderAlpha;
         const useCull = camTargetX !== undefined && camTargetZ !== undefined;
         const seen = this._seenIds;
         seen.clear();
@@ -205,10 +235,14 @@ export class FruitCharacterView {
                 continue;
             }
 
-            // Offscreen frustum-bounds culling for distant AI bots (saves draw calls & matrix traversal)
+            const rx = c.prevX + (c.x - c.prevX) * a;
+            const rz = c.prevZ + (c.z - c.prevZ) * a;
+            const rAngle = normalizeAngle(c.prevAngle + shortestAngleDelta(c.prevAngle, c.angle) * a);
+
+            // Offscreen frustum-bounds culling for distant AI bots
             if (useCull && c.isBot) {
-                const dx = c.x - camTargetX!;
-                const dz = c.z - camTargetZ!;
+                const dx = rx - camTargetX!;
+                const dz = rz - camTargetZ!;
                 if (Math.abs(dx) > CULL_HALF_X || dz < CULL_NORTH_Z || dz > CULL_SOUTH_Z) {
                     if (slot.root.active) slot.root.active = false;
                     continue;
@@ -216,30 +250,56 @@ export class FruitCharacterView {
             }
 
             if (!slot.root.active) slot.root.active = true;
-            slot.root.setPosition(c.x, 0, c.z);
+            slot.root.setPosition(rx, 0, rz);
 
-            // Model face points along local +Z -> yawY = atan2(cos(angle), sin(angle))
-            const yawRad = Math.atan2(Math.cos(c.angle), Math.sin(c.angle));
+            const yawRad = Math.atan2(Math.cos(rAngle), Math.sin(rAngle));
             const yawDeg = (yawRad * 180) / Math.PI;
             slot.root.setRotationFromEuler(0, yawDeg, 0);
 
-            // Procedural cute hop + squash-and-stretch + forward lean (+12°) + curve banking (±18°)
-            slot.hopPhase += dt * 11.5;
+            // Speed-reactive hop, forward lean & banking
+            const isBoosted = c.wallBoosting || c.speedOrbTimer > 0;
+            const hopRate = c.freezeTimer > 0 ? 6.5 : isBoosted ? 15.0 : 11.5;
+            slot.hopPhase += dt * hopRate;
             const bounce = Math.abs(Math.sin(slot.hopPhase));
-            const hopY = bounce * 0.17;
+            const hopY = bounce * (isBoosted ? 0.21 : 0.17);
             const squashY = 0.92 + bounce * 0.15;
             const squashXZ = 1.0 / Math.sqrt(squashY);
 
-            const targetBank = Math.max(-18, Math.min(18, -c.angularVelocity * 3.4));
+            const targetBank = Math.max(-20, Math.min(20, -c.angularVelocity * 3.4));
             slot.currentBank += (targetBank - slot.currentBank) * Math.min(1, dt * 14);
 
             slot.animPivot.setPosition(0, hopY, 0);
             slot.animPivot.setScale(squashXZ, squashY, squashXZ);
-            slot.animPivot.setRotationFromEuler(12, 0, slot.currentBank);
+            slot.animPivot.setRotationFromEuler(isBoosted ? 17 : 12, 0, slot.currentBank);
 
-            // Contact shadow subtly shrinks slightly at peak of hop
             const shadowScale = 1.0 - bounce * 0.14;
             slot.shadowNode.setScale(shadowScale, 1, shadowScale);
+
+            // Wall-Boost / Speed-Orb spinning aura ring
+            if (slot.boostAuraNode.active !== isBoosted) {
+                slot.boostAuraNode.active = isBoosted;
+            }
+            if (isBoosted) {
+                const pulse = 1.0 + Math.sin(slot.hopPhase * 1.4) * 0.1;
+                slot.boostAuraNode.setScale(pulse, 1, pulse);
+                slot.boostAuraNode.setRotationFromEuler(0, (slot.hopPhase * 42) % 360, 0);
+            }
+
+            // Shield Orb translucent bubble
+            const hasShield = c.shieldTimer > 0;
+            if (slot.shieldBubbleNode.active !== hasShield) {
+                slot.shieldBubbleNode.active = hasShield;
+            }
+            if (hasShield) {
+                const sp = 1.0 + Math.sin(slot.hopPhase * 1.2) * 0.05;
+                slot.shieldBubbleNode.setScale(sp, sp, sp);
+            }
+
+            // Team ring (Teams mode)
+            const showTeam = c.teamId > 0;
+            if (slot.teamRingNode.active !== showTeam) {
+                slot.teamRingNode.active = showTeam;
+            }
 
             // Crown for current #1 leader
             const isLeader = leaderId === c.id;
@@ -615,6 +675,33 @@ export class FruitCharacterView {
         crownNode.active = false;
         root.addChild(crownNode);
 
+        // 5. Wall-Boost / Speed-Orb aura ring
+        const boostAuraNode = new Node('BoostAura');
+        const boostMr = boostAuraNode.addComponent(MeshRenderer);
+        boostMr.mesh = this._sharedAuraRingMesh;
+        boostMr.setSharedMaterial(this._sharedBoostAuraMat, 0);
+        boostAuraNode.active = false;
+        root.addChild(boostAuraNode);
+
+        // 6. Shield Orb bubble
+        const shieldBubbleNode = new Node('ShieldBubble');
+        shieldBubbleNode.setPosition(0, 0.82, 0);
+        const shieldMr = shieldBubbleNode.addComponent(MeshRenderer);
+        shieldMr.mesh = this._sharedShieldMesh;
+        shieldMr.setSharedMaterial(this._sharedShieldMat, 0);
+        shieldBubbleNode.active = false;
+        root.addChild(shieldBubbleNode);
+
+        // 7. Team Squad indicator halo
+        const teamRingNode = new Node('TeamRing');
+        teamRingNode.setPosition(0, 0.02, 0);
+        teamRingNode.setScale(0.92, 1, 0.92);
+        const teamMr = teamRingNode.addComponent(MeshRenderer);
+        teamMr.mesh = this._sharedAuraRingMesh;
+        teamMr.setSharedMaterial(c.teamId === 2 ? this._sharedTeamBlueMat : this._sharedTeamRedMat, 0);
+        teamRingNode.active = c.teamId > 0;
+        root.addChild(teamRingNode);
+
         return {
             themeId: c.theme.id,
             visualVersion: c.visualVersion,
@@ -624,6 +711,9 @@ export class FruitCharacterView {
             shadowNode,
             chevronNode,
             crownNode,
+            boostAuraNode,
+            shieldBubbleNode,
+            teamRingNode,
             crownBaseY,
             hopPhase: c.id * 1.17,
             currentBank: 0,
@@ -757,6 +847,32 @@ export class FruitCharacterView {
         };
     }
 
+    private _createRingMesh(innerR: number, outerR: number, segments: number, y: number): Mesh {
+        const positions: number[] = [];
+        const normals: number[] = [];
+        const uvs: number[] = [];
+        const indices: number[] = [];
+        for (let i = 0; i <= segments; i++) {
+            const t = (i / segments) * Math.PI * 2;
+            const cs = Math.cos(t);
+            const sn = Math.sin(t);
+            positions.push(cs * innerR, y, sn * innerR, cs * outerR, y, sn * outerR);
+            normals.push(0, 1, 0, 0, 1, 0);
+            uvs.push(i / segments, 0, i / segments, 1);
+        }
+        for (let i = 0; i < segments; i++) {
+            const a = i * 2;
+            indices.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
+        }
+        return utils.MeshUtils.createMesh({
+            positions,
+            normals,
+            uvs,
+            indices,
+            primitiveMode: gfx.PrimitiveMode.TRIANGLE_LIST,
+        });
+    }
+
     private _createDiskMesh(radius: number, segments: number, y: number): Mesh {
         const positions: number[] = [0, y, 0];
         const normals: number[] = [0, 1, 0];
@@ -826,8 +942,14 @@ export class FruitCharacterView {
         this._sharedChevronMesh.destroy();
         this._sharedCrownMesh.destroy();
         this._sharedFallbackMesh.destroy();
+        this._sharedAuraRingMesh.destroy();
+        this._sharedShieldMesh.destroy();
         this._sharedShadowMat.destroy();
         this._sharedCrownMat.destroy();
+        this._sharedBoostAuraMat.destroy();
+        this._sharedShieldMat.destroy();
+        this._sharedTeamRedMat.destroy();
+        this._sharedTeamBlueMat.destroy();
         this._sharedVertexColorMat.destroy();
         this._sharedDefaultLitMat.destroy();
         if (this.root.isValid) this.root.destroy();

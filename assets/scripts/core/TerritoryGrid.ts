@@ -1,7 +1,9 @@
+import { isInsideArenaShape } from '../config/ArenaShapes';
 import { GameConfig, IGameConfig } from '../config/GameConfig';
 
 export const CELL_EMPTY = 0;
 export const CELL_OUTSIDE = 255;
+const MAX_WALL_DIST = 32;
 
 export interface GridCoord {
     gx: number;
@@ -15,9 +17,6 @@ export interface GridDirtyRect {
     maxZ: number;
 }
 
-const MAX_DIRTY_RECTS = 4;
-const DIRTY_MERGE_PAD = 12;
-
 export interface CaptureResult {
     readonly trailCellsConverted: number;
     readonly interiorCellsCaptured: number;
@@ -28,16 +27,24 @@ export interface CaptureResult {
     readonly stolenFromIds: number[];
 }
 
+const MAX_DIRTY_RECTS = 4;
+const DIRTY_MERGE_PAD = 12;
+
 /**
- * Pure TypeScript 160x160 circular territory & trail grid with zero-GC BFS flood-fill.
- * No Cocos engine imports — directly unit-testable.
+ * Pure TypeScript 320x320 shaped-island territory & trail grid with:
+ * - Zero-GC exterior BFS flood-fill inside per-owner bounding boxes
+ * - Precomputed O(1) `wallDistGrid` for Wall-Edge Speed Boost & shaped-island coastal sliding
+ * - Dirty-rect list tracking for partial CPU/GPU territory texture updates
+ * - Team-safe `captureLoop(ownerId, trailOwnerId)` separation
  */
 export class TerritoryGrid {
-    public readonly config: IGameConfig;
+    public config: IGameConfig;
     public readonly size: number;
     public readonly centerCell: number;
     public readonly ownerGrid: Uint8Array;
     public readonly trailGrid: Uint8Array;
+    /** Exact Manhattan cell distance (1..32) from nearest outer arena wall/coastline; 0 = outside */
+    public readonly wallDistGrid: Uint8Array;
     public totalPlayableCells: number = 0;
     public dirty: boolean = true;
     public fullDirty: boolean = true;
@@ -64,6 +71,7 @@ export class TerritoryGrid {
         const total = this.size * this.size;
         this.ownerGrid = new Uint8Array(total);
         this.trailGrid = new Uint8Array(total);
+        this.wallDistGrid = new Uint8Array(total);
         this._bfsVisited = new Uint8Array(total);
         this._bfsQueue = new Int32Array(total);
         this._ownerCounts = new Int32Array(256);
@@ -80,6 +88,11 @@ export class TerritoryGrid {
         for (let i = 0; i < MAX_DIRTY_RECTS; i++) {
             this._dirtyRects.push({ minX: 0, maxX: 0, minZ: 0, maxZ: 0 });
         }
+        this.reset();
+    }
+
+    public applyConfig(config: IGameConfig): void {
+        this.config = config;
         this.reset();
     }
 
@@ -108,7 +121,6 @@ export class TerritoryGrid {
         this.dirty = true;
         if (this.fullDirty) return;
 
-        // Merge with an overlapping or nearby dirty rect to avoid duplicate sub-uploads
         for (let i = 0; i < this._dirtyRectCount; i++) {
             const r = this._dirtyRects[i];
             if (
@@ -139,7 +151,8 @@ export class TerritoryGrid {
     public reset(): void {
         const s = this.size;
         const c = this.centerCell;
-        const rSq = this.config.ARENA_RADIUS_CELLS * this.config.ARENA_RADIUS_CELLS;
+        const invR = 1 / Math.max(1, this.config.ARENA_RADIUS_CELLS);
+        const shape = this.config.ARENA_SHAPE || 'circle';
         let playable = 0;
 
         this._ownerCounts.fill(0);
@@ -151,25 +164,143 @@ export class TerritoryGrid {
         this._trailMaxX.fill(-1);
         this._trailMinZ.fill(s);
         this._trailMaxZ.fill(-1);
+
+        const owner = this.ownerGrid;
+        const trail = this.trailGrid;
+        const wallDist = this.wallDistGrid;
         for (let gz = 0; gz < s; gz++) {
-            const dz = gz - c + 0.5;
+            const nz = (gz - c + 0.5) * invR;
             const row = gz * s;
             for (let gx = 0; gx < s; gx++) {
-                const dx = gx - c + 0.5;
+                const nx = (gx - c + 0.5) * invR;
                 const idx = row + gx;
-                this.trailGrid[idx] = CELL_EMPTY;
-                if (dx * dx + dz * dz <= rSq) {
-                    this.ownerGrid[idx] = CELL_EMPTY;
+                trail[idx] = CELL_EMPTY;
+                if (isInsideArenaShape(shape, nx, nz)) {
+                    owner[idx] = CELL_EMPTY;
+                    wallDist[idx] = MAX_WALL_DIST;
                     playable++;
                 } else {
-                    this.ownerGrid[idx] = CELL_OUTSIDE;
+                    owner[idx] = CELL_OUTSIDE;
+                    wallDist[idx] = 0;
                 }
             }
         }
+
         this.totalPlayableCells = playable;
+        this._buildWallDistanceField();
         this.dirty = true;
         this.fullDirty = true;
         this._dirtyRectCount = 0;
+    }
+
+    /**
+     * Multi-source BFS computing exact cell distance (1..MAX_WALL_DIST) from outer coastline/wall.
+     * Powers O(1) Wall-Edge Speed Boost & smooth coastal deflection on every island shape.
+     */
+    private _buildWallDistanceField(): void {
+        const s = this.size;
+        const owner = this.ownerGrid;
+        const dist = this.wallDistGrid;
+        const queue = this._bfsQueue;
+        let head = 0;
+        let tail = 0;
+
+        for (let gz = 0; gz < s; gz++) {
+            const row = gz * s;
+            for (let gx = 0; gx < s; gx++) {
+                const idx = row + gx;
+                if (owner[idx] === CELL_OUTSIDE) continue;
+                const atBorder =
+                    gx === 0 ||
+                    gx === s - 1 ||
+                    gz === 0 ||
+                    gz === s - 1 ||
+                    owner[idx - 1] === CELL_OUTSIDE ||
+                    owner[idx + 1] === CELL_OUTSIDE ||
+                    owner[idx - s] === CELL_OUTSIDE ||
+                    owner[idx + s] === CELL_OUTSIDE;
+                if (atBorder) {
+                    dist[idx] = 1;
+                    queue[tail++] = idx;
+                }
+            }
+        }
+
+        while (head < tail) {
+            const curr = queue[head++];
+            const nextD = dist[curr] + 1;
+            if (nextD >= MAX_WALL_DIST) continue;
+
+            const gx = curr % s;
+            const gz = (curr / s) | 0;
+
+            if (gx > 0) {
+                const n = curr - 1;
+                if (dist[n] > nextD) {
+                    dist[n] = nextD;
+                    queue[tail++] = n;
+                }
+            }
+            if (gx < s - 1) {
+                const n = curr + 1;
+                if (dist[n] > nextD) {
+                    dist[n] = nextD;
+                    queue[tail++] = n;
+                }
+            }
+            if (gz > 0) {
+                const n = curr - s;
+                if (dist[n] > nextD) {
+                    dist[n] = nextD;
+                    queue[tail++] = n;
+                }
+            }
+            if (gz < s - 1) {
+                const n = curr + s;
+                if (dist[n] > nextD) {
+                    dist[n] = nextD;
+                    queue[tail++] = n;
+                }
+            }
+        }
+    }
+
+    public getWallDistanceCells(gx: number, gz: number): number {
+        if (!this.inBounds(gx, gz)) return 0;
+        return this.wallDistGrid[gz * this.size + gx];
+    }
+
+    /**
+     * Computes unit inward vector pointing away from the nearest arena coastline/wall using
+     * smoothed finite differences of `wallDistGrid`.
+     */
+    public getInwardDirection(gx: number, gz: number): { nx: number; nz: number } {
+        const s = this.size;
+        const cx = gx < 2 ? 2 : gx > s - 3 ? s - 3 : gx;
+        const cz = gz < 2 ? 2 : gz > s - 3 ? s - 3 : gz;
+        const d = this.wallDistGrid;
+        const idx = cz * s + cx;
+        const dx =
+            (d[idx + 1] - d[idx - 1]) * 2 +
+            (d[idx + 2] - d[idx - 2]) +
+            (d[idx - s + 1] - d[idx - s - 1]) +
+            (d[idx + s + 1] - d[idx + s - 1]);
+        const dz =
+            (d[idx + s] - d[idx - s]) * 2 +
+            (d[idx + 2 * s] - d[idx - 2 * s]) +
+            (d[idx + s - 1] - d[idx - s - 1]) +
+            (d[idx + s + 1] - d[idx - s + 1]);
+        const len = Math.hypot(dx, dz);
+        if (len > 1e-4) {
+            return { nx: dx / len, nz: dz / len };
+        }
+        // Fallback toward arena center
+        const w = this.gridToWorld(cx, cz);
+        const wLen = Math.hypot(w.wx, w.wz);
+        if (wLen > 1e-4) {
+            return { nx: -w.wx / wLen, nz: -w.wz / wLen };
+        }
+        return { nx: 0, nz: -1 };
     }
 
     public worldToGrid(wx: number, wz: number): GridCoord {
@@ -263,11 +394,6 @@ export class TerritoryGrid {
         return stamped;
     }
 
-    /**
-     * Stamps a 4-connected path from (x0, z0) to (x1, z1) into trailGrid for ownerId,
-     * ensuring zero diagonal leaks during BFS flood fill.
-     * Returns newly stamped cell indices in order.
-     */
     public stampTrailSegment(
         x0: number,
         z0: number,
@@ -290,7 +416,6 @@ export class TerritoryGrid {
             outEnteredCells.push(idx);
         };
 
-        // 4-connected supercover step: move horizontally then vertically per step so diagonals stay watertight
         let err = dx - dz;
         let guard = 0;
         const maxSteps = dx + dz + 4;
@@ -312,26 +437,26 @@ export class TerritoryGrid {
         }
     }
 
-    public setTrailCell(idx: number, ownerId: number): void {
+    public setTrailCell(idx: number, trailOwnerId: number): void {
         if (idx >= 0 && idx < this.trailGrid.length && this.ownerGrid[idx] !== CELL_OUTSIDE) {
-            this.trailGrid[idx] = ownerId;
-            if (ownerId > 0) {
+            this.trailGrid[idx] = trailOwnerId;
+            if (trailOwnerId > 0) {
                 const s = this.size;
                 const gx = idx % s;
                 const gz = (idx / s) | 0;
-                if (gx < this._trailMinX[ownerId]) this._trailMinX[ownerId] = gx;
-                if (gx > this._trailMaxX[ownerId]) this._trailMaxX[ownerId] = gx;
-                if (gz < this._trailMinZ[ownerId]) this._trailMinZ[ownerId] = gz;
-                if (gz > this._trailMaxZ[ownerId]) this._trailMaxZ[ownerId] = gz;
+                if (gx < this._trailMinX[trailOwnerId]) this._trailMinX[trailOwnerId] = gx;
+                if (gx > this._trailMaxX[trailOwnerId]) this._trailMaxX[trailOwnerId] = gx;
+                if (gz < this._trailMinZ[trailOwnerId]) this._trailMinZ[trailOwnerId] = gz;
+                if (gz > this._trailMaxZ[trailOwnerId]) this._trailMaxZ[trailOwnerId] = gz;
             }
         }
     }
 
-    public clearTrail(ownerId: number): void {
-        const minX = this._trailMinX[ownerId];
-        const maxX = this._trailMaxX[ownerId];
-        const minZ = this._trailMinZ[ownerId];
-        const maxZ = this._trailMaxZ[ownerId];
+    public clearTrail(trailOwnerId: number): void {
+        const minX = this._trailMinX[trailOwnerId];
+        const maxX = this._trailMaxX[trailOwnerId];
+        const minZ = this._trailMinZ[trailOwnerId];
+        const maxZ = this._trailMaxZ[trailOwnerId];
         if (minX <= maxX && minZ <= maxZ) {
             const s = this.size;
             const trail = this.trailGrid;
@@ -339,16 +464,16 @@ export class TerritoryGrid {
                 const row = gz * s;
                 for (let gx = minX; gx <= maxX; gx++) {
                     const idx = row + gx;
-                    if (trail[idx] === ownerId) {
+                    if (trail[idx] === trailOwnerId) {
                         trail[idx] = CELL_EMPTY;
                     }
                 }
             }
         }
-        this._trailMinX[ownerId] = this.size;
-        this._trailMaxX[ownerId] = -1;
-        this._trailMinZ[ownerId] = this.size;
-        this._trailMaxZ[ownerId] = -1;
+        this._trailMinX[trailOwnerId] = this.size;
+        this._trailMaxX[trailOwnerId] = -1;
+        this._trailMinZ[trailOwnerId] = this.size;
+        this._trailMaxZ[trailOwnerId] = -1;
     }
 
     public clearOwner(ownerId: number): void {
@@ -411,11 +536,85 @@ export class TerritoryGrid {
     }
 
     /**
-     * Converts ownerId's trail to owned territory and runs zero-GC exterior BFS flood-fill
-     * inside a 1-cell padded bounding box of ownerId's cells. Handles arbitrary concave,
-     * donut, enemy-crossing, and >180° wraparound loops reliably.
+     * Transfers 100% of `fromOwnerId`'s territory cells directly to `toOwnerId` in O(victim bbox)
+     * and clears `fromOwnerId`'s active trail. Used when a contestant eliminates a rival.
      */
-    public captureLoop(ownerId: number): CaptureResult {
+    public transferOwner(
+        fromOwnerId: number,
+        toOwnerId: number
+    ): { transferredCells: number; deltaPercent: number; centroidX: number; centroidZ: number } {
+        if (fromOwnerId === toOwnerId) {
+            this.clearTrail(fromOwnerId);
+            return { transferredCells: 0, deltaPercent: 0, centroidX: 0, centroidZ: 0 };
+        }
+
+        const s = this.size;
+        const oMinX = this._ownerMinX[fromOwnerId];
+        const oMaxX = this._ownerMaxX[fromOwnerId];
+        const oMinZ = this._ownerMinZ[fromOwnerId];
+        const oMaxZ = this._ownerMaxZ[fromOwnerId];
+
+        let transferred = 0;
+        let sumGx = 0;
+        let sumGz = 0;
+        let dMinX = s;
+        let dMaxX = -1;
+        let dMinZ = s;
+        let dMaxZ = -1;
+
+        if (oMinX <= oMaxX && oMinZ <= oMaxZ) {
+            const owner = this.ownerGrid;
+            for (let gz = oMinZ; gz <= oMaxZ; gz++) {
+                const row = gz * s;
+                for (let gx = oMinX; gx <= oMaxX; gx++) {
+                    const idx = row + gx;
+                    if (owner[idx] === fromOwnerId) {
+                        owner[idx] = toOwnerId;
+                        transferred++;
+                        sumGx += gx;
+                        sumGz += gz;
+                        if (gx < dMinX) dMinX = gx;
+                        if (gx > dMaxX) dMaxX = gx;
+                        if (gz < dMinZ) dMinZ = gz;
+                        if (gz > dMaxZ) dMaxZ = gz;
+                    }
+                }
+            }
+        }
+
+        this.clearTrail(fromOwnerId);
+
+        this._ownerCounts[fromOwnerId] = 0;
+        this._ownerMinX[fromOwnerId] = s;
+        this._ownerMaxX[fromOwnerId] = -1;
+        this._ownerMinZ[fromOwnerId] = s;
+        this._ownerMaxZ[fromOwnerId] = -1;
+
+        let centroidX = 0;
+        let centroidZ = 0;
+        if (transferred > 0) {
+            this._ownerCounts[toOwnerId] = (this._ownerCounts[toOwnerId] || 0) + transferred;
+            if (dMinX < this._ownerMinX[toOwnerId]) this._ownerMinX[toOwnerId] = dMinX;
+            if (dMaxX > this._ownerMaxX[toOwnerId]) this._ownerMaxX[toOwnerId] = dMaxX;
+            if (dMinZ < this._ownerMinZ[toOwnerId]) this._ownerMinZ[toOwnerId] = dMinZ;
+            if (dMaxZ > this._ownerMaxZ[toOwnerId]) this._ownerMaxZ[toOwnerId] = dMaxZ;
+            this.markDirtyRect(dMinX, dMaxX, dMinZ, dMaxZ);
+
+            const half = this.config.WORLD_SIZE * 0.5;
+            centroidX = (sumGx / transferred + 0.5) * this.config.CELL_WORLD_SIZE - half;
+            centroidZ = (sumGz / transferred + 0.5) * this.config.CELL_WORLD_SIZE - half;
+        }
+
+        const deltaPercent = this.totalPlayableCells > 0 ? (transferred / this.totalPlayableCells) * 100 : 0;
+        return { transferredCells: transferred, deltaPercent, centroidX, centroidZ };
+    }
+
+    /**
+     * Converts `trailOwnerId`'s trail into `ownerId`'s territory and runs zero-GC exterior BFS flood-fill.
+     * In FFA mode `trailOwnerId === ownerId`; in Teams mode `ownerId` is the shared team territory id while
+     * `trailOwnerId` is the individual contestant id so teammates' active trails remain untouched.
+     */
+    public captureLoop(ownerId: number, trailOwnerId: number = ownerId): CaptureResult {
         const s = this.size;
         const owner = this.ownerGrid;
         const trail = this.trailGrid;
@@ -436,16 +635,16 @@ export class TerritoryGrid {
         let sumGx = 0;
         let sumGz = 0;
 
-        const scanMinX = Math.max(0, Math.min(this._ownerMinX[ownerId], this._trailMinX[ownerId]));
-        const scanMaxX = Math.min(s - 1, Math.max(this._ownerMaxX[ownerId], this._trailMaxX[ownerId]));
-        const scanMinZ = Math.max(0, Math.min(this._ownerMinZ[ownerId], this._trailMinZ[ownerId]));
-        const scanMaxZ = Math.min(s - 1, Math.max(this._ownerMaxZ[ownerId], this._trailMaxZ[ownerId]));
+        const scanMinX = Math.max(0, Math.min(this._ownerMinX[ownerId], this._trailMinX[trailOwnerId]));
+        const scanMaxX = Math.min(s - 1, Math.max(this._ownerMaxX[ownerId], this._trailMaxX[trailOwnerId]));
+        const scanMinZ = Math.max(0, Math.min(this._ownerMinZ[ownerId], this._trailMinZ[trailOwnerId]));
+        const scanMaxZ = Math.min(s - 1, Math.max(this._ownerMaxZ[ownerId], this._trailMaxZ[trailOwnerId]));
 
         for (let gz = scanMinZ; gz <= scanMaxZ; gz++) {
             const row = gz * s;
             for (let gx = scanMinX; gx <= scanMaxX; gx++) {
                 const idx = row + gx;
-                if (trail[idx] === ownerId) {
+                if (trail[idx] === trailOwnerId) {
                     trail[idx] = CELL_EMPTY;
                     const prev = owner[idx];
                     if (prev !== CELL_OUTSIDE && prev !== ownerId) {
@@ -473,11 +672,10 @@ export class TerritoryGrid {
             }
         }
 
-        // Trail cells for ownerId are now completely cleared
-        this._trailMinX[ownerId] = s;
-        this._trailMaxX[ownerId] = -1;
-        this._trailMinZ[ownerId] = s;
-        this._trailMaxZ[ownerId] = -1;
+        this._trailMinX[trailOwnerId] = s;
+        this._trailMaxX[trailOwnerId] = -1;
+        this._trailMinZ[trailOwnerId] = s;
+        this._trailMaxZ[trailOwnerId] = -1;
 
         if (minX > maxX || minZ > maxZ) {
             this._ownerMinX[ownerId] = s;
@@ -495,7 +693,6 @@ export class TerritoryGrid {
             };
         }
 
-        // Pad bounding box by 1 cell on each side so exterior BFS can flow freely around ownerId's silhouette
         const bMinX = Math.max(0, minX - 1);
         const bMaxX = Math.min(s - 1, maxX + 1);
         const bMinZ = Math.max(0, minZ - 1);
@@ -586,7 +783,6 @@ export class TerritoryGrid {
             }
         }
 
-        // Tighten ownerId's tracked bounding box to its exact current silhouette
         this._ownerMinX[ownerId] = minX;
         this._ownerMaxX[ownerId] = maxX;
         this._ownerMinZ[ownerId] = minZ;
@@ -627,9 +823,6 @@ export class TerritoryGrid {
         };
     }
 
-    /**
-     * Finds the nearest cell owned by ownerId around (gx, gz) using an expanding stride search.
-     */
     public findNearestOwnedCell(ownerId: number, gx: number, gz: number, maxRadius: number = 32): GridCoord | null {
         const s = this.size;
         const owner = this.ownerGrid;

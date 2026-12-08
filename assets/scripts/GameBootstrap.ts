@@ -22,29 +22,53 @@ import {
     view,
 } from 'cc';
 import { SoundSynth } from './audio/SoundSynth';
+import { ArenaShapeId, getArenaShapeMeta } from './config/ArenaShapes';
 import {
+    FruitTheme,
     RANDOM_FRUIT_ID,
+    RGB,
     buildFruitCatalog,
     normalizeFruitId,
     resolveFruitNameFromAsset,
 } from './config/FruitCatalog';
-import { GameConfig } from './config/GameConfig';
-import { GameSimulation } from './core/GameSimulation';
+import { GameConfig, IGameConfig } from './config/GameConfig';
+import { GameModeId, buildModeConfig, getGameModeById } from './config/GameModes';
+import { GameSimulation, OrbType } from './core/GameSimulation';
+import {
+    PlayerProgressStore,
+    PlayerSettings,
+    START_BIGGER_COIN_COST,
+    UnlockedFruitNotice,
+    getQualityTextureRes,
+} from './data/PlayerProgressStore';
 import { InputController } from './input/InputController';
 import { ArenaEnvironment } from './rendering/ArenaEnvironment';
 import { CameraFollowController } from './rendering/CameraFollowController';
 import { FruitCharacterView } from './rendering/FruitCharacterView';
 import { FruitPreviewStage } from './rendering/FruitPreviewStage';
+import { OrbRenderer } from './rendering/OrbRenderer';
 import { TerritoryRenderer } from './rendering/TerritoryRenderer';
 import { TrailRenderer } from './rendering/TrailRenderer';
 import { VfxManager } from './rendering/VfxManager';
+import { HeroesModalView } from './ui/HeroesModalView';
 import { HudView } from './ui/HudView';
 import { MenuScreensView } from './ui/MenuScreensView';
+import { ModesMapsModalView } from './ui/ModesMapsModalView';
+import { SettingsModalView } from './ui/SettingsModalView';
 import { SplashScreenView } from './ui/SplashScreenView';
+import { UnlockShowcaseModal } from './ui/UnlockShowcaseModal';
 
 const { ccclass } = _decorator;
 
-const BEST_SCORE_STORAGE_KEY = 'fruit_io_best_percent_v1';
+const FIXED_SIM_DT = 1 / 60;
+const MAX_FIXED_SUBSTEPS = 3;
+
+const ORB_VFX_RGB: Record<OrbType, RGB> = {
+    speed: { r: 255, g: 168, b: 22 },
+    shield: { r: 44, g: 214, b: 255 },
+    freeze: { r: 162, g: 98, b: 255 },
+    coin: { r: 255, g: 224, b: 48 },
+};
 
 export interface FruitIOQATelemetry {
     ready: boolean;
@@ -54,6 +78,10 @@ export interface FruitIOQATelemetry {
     selectedFruit: string;
     activePlayerFruit: string | null;
     activeBotFruits: string[];
+    mode: GameModeId;
+    island: ArenaShapeId;
+    coins: number;
+    gems: number;
     fps: number;
     player: {
         alive: boolean;
@@ -65,6 +93,8 @@ export interface FruitIOQATelemetry {
         territoryPercent: number;
         peakPercent: number;
         kills: number;
+        wallBoosting: boolean;
+        storedOrb: string | null;
     } | null;
     aliveBots: number;
     leaderboard: { name: string; percent: number; isPlayer: boolean }[];
@@ -75,22 +105,29 @@ export interface FruitIOQATelemetry {
         backToMenu: () => void;
         selectFruit: (fruitId: string) => void;
         cycleFruit: (delta: number) => string;
+        selectMode: (modeId: GameModeId, islandId?: ArenaShapeId) => void;
+        activateOrb: () => boolean;
         forceSelfEliminate: () => void;
     };
 }
 
 /**
- * Main entry component for Fruit.io.
- * Automatically discovers and loads all GLB fruit prefabs in assets/resources/models/
- * and wires the 3D camera, arena, territory renderer, trails, characters, VFX, audio, input, and UI.
+ * Main entry component for Fruitopia 2.0:
+ * - Fixed-timestep 60Hz core simulation + render interpolation (`renderAlpha`)
+ * - 5 Game Modes + 4 Shaped Fruit Islands + Wall-Edge Speed Boost + Power-Up Orbs
+ * - Persistent PlayerProgressStore (Coins, Gems, Hero Quests, Settings, Graphics Tiers)
+ * - Paper.io 2-inspired Home Hub, Heroes Gallery, Modes/Islands Selector, Settings, and Unlock Showcase
  */
 @ccclass('GameBootstrap')
 export class GameBootstrap extends Component {
+    private _store!: PlayerProgressStore;
+    private _activeConfig: IGameConfig = GameConfig;
     private _sim!: GameSimulation;
     private _worldRoot!: Node;
     private _arenaEnv!: ArenaEnvironment;
     private _territoryRenderer!: TerritoryRenderer;
     private _trailRenderer!: TrailRenderer;
+    private _orbRenderer!: OrbRenderer;
     private _characterView!: FruitCharacterView;
     private _previewStage!: FruitPreviewStage;
     private _cameraCtrl!: CameraFollowController;
@@ -99,13 +136,22 @@ export class GameBootstrap extends Component {
     private _inputCtrl!: InputController;
     private _hud!: HudView;
     private _menus!: MenuScreensView;
+    private _heroesModal!: HeroesModalView;
+    private _modesModal!: ModesMapsModalView;
+    private _settingsModal!: SettingsModalView;
+    private _unlockModal!: UnlockShowcaseModal;
     private _splash: SplashScreenView | null = null;
 
+    private _catalog: FruitTheme[] = [];
     private _selectedFruitId: string = RANDOM_FRUIT_ID;
-    private _bestPercent: number = 0;
+    private _startBiggerArmed: boolean = false;
+    private _pendingUnlocks: UnlockedFruitNotice[] = [];
     private _worldBuilt: boolean = false;
     private _ready: boolean = false;
+    private _simAccumulator: number = 0;
+    private _wallSparkTimer: number = 0;
     private _fpsSmooth: number = 60;
+
     private _qaTelemetry: FruitIOQATelemetry | null = null;
     private _qaLastStateVersion: number = -1;
     private _qaLastLoadedCount: number = -1;
@@ -119,6 +165,8 @@ export class GameBootstrap extends Component {
         territoryPercent: 0,
         peakPercent: 0,
         kills: 0,
+        wallBoosting: false,
+        storedOrb: null as string | null,
     };
 
     protected onLoad(): void {
@@ -127,16 +175,21 @@ export class GameBootstrap extends Component {
         if (typeof document !== 'undefined') {
             document.title = 'Fruitopia';
         }
-        // Cap runaway 3x Retina GPU fill-rate on high-PPI mobile web browsers while keeping desktop/1x crisp
         if (sys.isMobile && sys.isBrowser && screen.devicePixelRatio > 2.0) {
             view.enableRetina(false);
         }
         this._applyResponsiveResolution();
         screen.on('window-resize', this._applyResponsiveResolution, this);
 
-        this._bestPercent = this._loadBestScore();
+        this._store = new PlayerProgressStore();
+        this._selectedFruitId = this._store.selectedFruitId;
+        this._activeConfig = this._buildCurrentConfig(false);
+
         this._sound = new SoundSynth();
-        this._sim = new GameSimulation(GameConfig);
+        this._sound.setSfxEnabled(this._store.settings.sfx);
+        this._sound.setBgmEnabled(this._store.settings.bgm);
+
+        this._sim = new GameSimulation(this._activeConfig);
 
         const scene = director.getScene()!;
         this._worldRoot = new Node('FruitIOWorld');
@@ -147,26 +200,33 @@ export class GameBootstrap extends Component {
         const mainCam = this._ensureMain3DCamera(scene);
         const canvasNode = this._ensureUICanvas(scene);
 
-        // 2. Build Input & Fruit-Themed Menu UI (2D / unlit — no builtin-standard dependency)
+        // 2. Input controller (Desktop WASD/Mouse + Mobile Floating/Fixed Joystick + Space/Shift Orb)
         this._inputCtrl = new InputController(canvasNode);
+        this._inputCtrl.setControlStyle(this._store.settings.controlStyle);
+        this._inputCtrl.setHapticsEnabled(this._store.settings.haptics);
         this._inputCtrl.setQuickStartHandler(() => {
+            if (!this._ready || this._hasAnyModalOpen()) return;
             if (
-                this._ready &&
-                (this._sim.phase === 'MENU_ATTRACT' || this._sim.phase === 'GAME_OVER' || this._sim.phase === 'VICTORY')
+                this._sim.phase === 'MENU_ATTRACT' ||
+                this._sim.phase === 'GAME_OVER' ||
+                this._sim.phase === 'VICTORY'
             ) {
                 this._startPlayableMatch();
             }
         });
+        this._inputCtrl.setOrbActivateHandler(() => {
+            if (this._sim.phase === 'PLAYING') {
+                this._triggerPlayerOrb();
+            }
+        });
 
-        this._menus = new MenuScreensView(canvasNode, this._selectedFruitId, this._bestPercent, {
+        // 3. Home Hub, End Screen & Paper.io 2 Modals (pure 2D UI — no builtin-standard dependency)
+        const initialBest = this._store.getBestPercent(this._store.selectedModeId, this._store.selectedIslandId);
+        this._menus = new MenuScreensView(canvasNode, this._selectedFruitId, initialBest, {
             onSelectFruit: (fruitId) => {
                 this._sound.unlock();
                 this._sound.playClick();
-                this._selectedFruitId = fruitId;
-                if (this._previewStage) {
-                    this._previewStage.setSelectedFruit(fruitId);
-                }
-                this._publishQA();
+                this._selectHeroFruit(fruitId);
             },
             onPlay: () => {
                 if (!this._ready) return;
@@ -186,17 +246,116 @@ export class GameBootstrap extends Component {
                 this._sound.playClick();
                 this._enterMenuAttract();
             },
+            onOpenModes: () => {
+                if (!this._ready) return;
+                this._sound.unlock();
+                this._sound.playClick();
+                this._closeAllModals();
+                this._modesModal.open();
+            },
+            onOpenHeroes: () => {
+                if (!this._ready) return;
+                this._sound.unlock();
+                this._sound.playClick();
+                this._closeAllModals();
+                this._heroesModal.open();
+            },
+            onOpenSettings: () => {
+                if (!this._ready) return;
+                this._sound.unlock();
+                this._sound.playClick();
+                this._closeAllModals();
+                this._settingsModal.open();
+            },
+            onToggleStartBigger: () => {
+                if (!this._ready) return;
+                this._sound.unlock();
+                this._sound.playClick();
+                if (this._startBiggerArmed) {
+                    this._startBiggerArmed = false;
+                } else if (this._store.coins >= START_BIGGER_COIN_COST) {
+                    this._startBiggerArmed = true;
+                }
+                this._syncHomeHubUI();
+            },
         });
         this._menus.hideAll();
 
-        // 3. Show Fruitopia Splash Screen with live progress bar immediately on frame 0
-        // Prefer imported SpriteFrame (supports GPU compression & ref-counted VRAM release), with ImageAsset fallback
+        this._modesModal = new ModesMapsModalView(canvasNode, this._store, {
+            onSelectMode: (modeId, islandId) => {
+                this._sound.unlock();
+                this._sound.playClick();
+                this._selectModeAndIsland(modeId, islandId);
+            },
+            onPlayNow: () => {
+                this._sound.unlock();
+                this._sound.playClick();
+                this._modesModal.close();
+                this._startPlayableMatch();
+            },
+            onClose: () => {
+                this._sound.playClick();
+                this._modesModal.close();
+            },
+        });
+
+        this._heroesModal = new HeroesModalView(canvasNode, this._store, {
+            onSelectFruit: (fruitId) => {
+                this._sound.unlock();
+                this._sound.playClick();
+                this._selectHeroFruit(fruitId);
+            },
+            onUnlockFruit: (fruitId) => {
+                this._sound.unlock();
+                const ok = this._store.unlockFruitWithCoins(fruitId);
+                if (!ok) {
+                    this._sound.playClick();
+                    return false;
+                }
+                this._selectedFruitId = fruitId;
+                this._syncAvailableFruitsToMenu();
+                this._syncHomeHubUI();
+                this._heroesModal.close();
+                this._pendingUnlocks.push({ fruitId, questLabel: 'Unlocked with Coins!' });
+                this._showNextUnlockShowcase();
+                return true;
+            },
+            onClose: () => {
+                this._sound.playClick();
+                this._heroesModal.close();
+            },
+        });
+
+        this._settingsModal = new SettingsModalView(canvasNode, this._store, {
+            onSettingsChanged: (settings) => {
+                this._sound.unlock();
+                this._sound.playClick();
+                this._applySettings(settings);
+            },
+            onResetProgress: () => {
+                this._sound.playClick();
+                this._store.resetProgress();
+                this._startBiggerArmed = false;
+                this._selectedFruitId = this._store.selectedFruitId;
+                this._syncAvailableFruitsToMenu();
+                this._settingsModal.close();
+                this._applyConfigToWorld(this._buildCurrentConfig(false));
+                this._enterMenuAttract();
+            },
+            onClose: () => {
+                this._sound.playClick();
+                this._settingsModal.close();
+            },
+        });
+
+        this._unlockModal = new UnlockShowcaseModal(canvasNode);
+
+        // 4. Show Fruitopia Splash Screen with live progress bar immediately on frame 0
         this._splash = new SplashScreenView(canvasNode);
         this._splash.setProgress(0.08, 'LOADING FRUITOPIA...');
         this._loadSplashArtwork();
 
-        // 4. Load all GLB fruit prefabs from assets/resources/models/ FIRST so Cocos registers
-        // builtin-standard EffectAsset before constructing 3D lit renderers.
+        // 5. Load all GLB fruit prefabs from assets/resources/models/ FIRST
         this._loadFruitModels(mainCam, canvasNode);
     }
 
@@ -214,7 +373,6 @@ export class GameBootstrap extends Component {
                 this._splash.setProgress(0.14, 'LOADING FRUITS...');
                 return;
             }
-            // Fallback when splash_bg.jpg has not yet been switched to Type = sprite-frame in Inspector
             resources.load('textures/splash_bg', ImageAsset, (imgErr, imgAsset) => {
                 if (!this.isValid || !this._splash || this._splash.isFinished) {
                     if (!imgErr && imgAsset) {
@@ -247,7 +405,6 @@ export class GameBootstrap extends Component {
             (finished, total) => {
                 if (!this.isValid || !this._splash) return;
                 const frac = total > 0 ? Math.min(1, finished / total) : 0.5;
-                // Map GLB prefab loading across 14%..86% of the splash progress bar
                 this._splash.setProgress(0.14 + frac * 0.72, 'LOADING FRUITS...');
             },
             (err, prefabs) => {
@@ -278,31 +435,39 @@ export class GameBootstrap extends Component {
                     }
                 }
 
-                // Build 3D World, Renderers & HUD now that dynamic GLB prefabs & builtin-standard are loaded
-                this._cameraCtrl = new CameraFollowController(mainCam.node, mainCam, GameConfig);
-                this._arenaEnv = new ArenaEnvironment(this._worldRoot, GameConfig);
-                this._territoryRenderer = new TerritoryRenderer(this._worldRoot, GameConfig);
-                this._trailRenderer = new TrailRenderer(this._worldRoot, GameConfig);
+                // Build 3D World, Renderers & Paper.io 2 HUD
+                const cfg = this._activeConfig;
+                this._cameraCtrl = new CameraFollowController(mainCam.node, mainCam, cfg);
+                this._arenaEnv = new ArenaEnvironment(this._worldRoot, cfg);
+                this._territoryRenderer = new TerritoryRenderer(this._worldRoot, cfg);
+                this._trailRenderer = new TrailRenderer(this._worldRoot, cfg);
+                this._orbRenderer = new OrbRenderer(this._worldRoot);
                 this._characterView = new FruitCharacterView(this._worldRoot);
                 this._vfx = new VfxManager(this._worldRoot);
-                this._hud = new HudView(canvasNode, GameConfig, this._territoryRenderer.minimapTexture, () => {
-                    this._sound.unlock();
-                    return this._sound.toggleMute();
-                });
+                this._vfx.setQuality(this._store.settings.quality);
 
-                // Keep Splash Screen strictly above Start Menu & HUD while it completes fade-out
+                this._hud = new HudView(canvasNode, cfg, this._territoryRenderer.minimapTexture, {
+                    onActivateOrb: () => this._triggerPlayerOrb(),
+                });
+                // Place HUD strictly above GameplayInputLayer (index 0) and below Menus & Modals
+                this._hud.root.setSiblingIndex(1);
+
+                // Keep Splash strictly on top until fade-out finishes
                 if (this._splash && this._splash.root.isValid) {
                     this._splash.root.setSiblingIndex(canvasNode.children.length - 1);
                 }
 
-                const catalog = buildFruitCatalog(Array.from(prefabMap.keys()));
+                this._catalog = buildFruitCatalog(Array.from(prefabMap.keys()));
                 this._characterView.setPrefabMap(prefabMap);
                 this._previewStage = new FruitPreviewStage(this._worldRoot, this._characterView);
-                this._previewStage.setCatalog(catalog);
+                this._previewStage.setCatalog(this._catalog);
                 this._previewStage.setSelectedFruit(this._selectedFruitId);
                 this._menus.setPreviewTexture(this._previewStage.renderTexture);
-                this._sim.setAvailableThemes(catalog);
-                this._menus.setAvailableFruits(catalog, this._selectedFruitId);
+                this._unlockModal.setPreviewTexture(this._previewStage.renderTexture);
+
+                this._sim.setAvailableThemes(this._catalog);
+                this._heroesModal.setCatalog(this._catalog);
+                this._syncAvailableFruitsToMenu();
                 this._finishStartup();
             }
         );
@@ -326,13 +491,120 @@ export class GameBootstrap extends Component {
         }
     }
 
+    private _buildCurrentConfig(startBigger: boolean): IGameConfig {
+        return buildModeConfig(this._store.selectedModeId, this._store.selectedIslandId, {
+            startBigger,
+            textureRes: getQualityTextureRes(this._store.settings.quality),
+            baseConfig: GameConfig,
+        });
+    }
+
+    private _applyConfigToWorld(cfg: IGameConfig): void {
+        this._activeConfig = cfg;
+        this._sim.configure(cfg);
+        if (this._worldBuilt) {
+            this._arenaEnv.rebuildForConfig(cfg);
+            this._territoryRenderer.applyConfig(cfg);
+            this._trailRenderer.applyConfig(cfg);
+            this._cameraCtrl.applyConfig(cfg);
+            this._hud.applyConfig(cfg);
+        }
+    }
+
+    private _applySettings(settings: Readonly<PlayerSettings>): void {
+        this._sound.setSfxEnabled(settings.sfx);
+        this._sound.setBgmEnabled(settings.bgm);
+        this._inputCtrl.setControlStyle(settings.controlStyle);
+        this._inputCtrl.setHapticsEnabled(settings.haptics);
+        if (this._vfx) {
+            this._vfx.setQuality(settings.quality);
+        }
+        const newTexRes = getQualityTextureRes(settings.quality);
+        if (this._worldBuilt && newTexRes !== this._activeConfig.TEXTURE_RES) {
+            const nextCfg = this._buildCurrentConfig(false);
+            this._activeConfig = nextCfg;
+            this._territoryRenderer.applyConfig(nextCfg);
+            this._territoryRenderer.rebuildIfDirty(this._sim.grid, this._sim.contestants);
+        }
+    }
+
+    private _selectHeroFruit(fruitId: string): void {
+        this._selectedFruitId = fruitId;
+        this._store.setSelection(fruitId);
+        this._menus.highlightSelectedFruit(fruitId);
+        if (this._previewStage) {
+            this._previewStage.setSelectedFruit(fruitId);
+        }
+        this._syncHomeHubUI();
+        this._publishQA();
+    }
+
+    private _selectModeAndIsland(modeId: GameModeId, islandId?: ArenaShapeId): void {
+        this._store.setSelection(undefined, modeId, islandId);
+        if (this._worldBuilt && this._sim.phase === 'MENU_ATTRACT') {
+            this._applyConfigToWorld(this._buildCurrentConfig(false));
+            this._enterMenuAttract();
+        } else {
+            this._syncHomeHubUI();
+        }
+    }
+
+    private _syncAvailableFruitsToMenu(): void {
+        const unlockedThemes = this._catalog.filter((t) => this._store.isFruitUnlocked(t.id));
+        const list = unlockedThemes.length > 0 ? unlockedThemes : this._catalog;
+        if (this._selectedFruitId !== RANDOM_FRUIT_ID && !this._store.isFruitUnlocked(this._selectedFruitId)) {
+            this._selectedFruitId = RANDOM_FRUIT_ID;
+        }
+        this._menus.setAvailableFruits(list, this._selectedFruitId);
+    }
+
+    private _syncHomeHubUI(): void {
+        const best = this._store.getBestPercent(this._store.selectedModeId, this._store.selectedIslandId);
+        if (this._startBiggerArmed && this._store.coins < START_BIGGER_COIN_COST) {
+            this._startBiggerArmed = false;
+        }
+        const unlockedCount = this._catalog.filter((f) => this._store.isFruitUnlocked(f.id)).length;
+        this._menus.updateHomeState({
+            modeId: this._store.selectedModeId,
+            islandId: this._store.selectedIslandId,
+            coins: this._store.coins,
+            gems: this._store.gems,
+            bestPercent: best,
+            startBigger: this._startBiggerArmed,
+            unlockedCount,
+            totalFruits: Math.max(unlockedCount, this._catalog.length),
+        });
+    }
+
+    private _closeAllModals(): void {
+        this._modesModal.close();
+        this._heroesModal.close();
+        this._settingsModal.close();
+    }
+
+    private _hasAnyModalOpen(): boolean {
+        return (
+            this._modesModal.isOpen ||
+            this._heroesModal.isOpen ||
+            this._settingsModal.isOpen ||
+            this._unlockModal.isOpen
+        );
+    }
+
     private _enterMenuAttract(): void {
+        this._closeAllModals();
         this._resetVisualPools();
+        this._simAccumulator = 0;
+        const cfg = this._buildCurrentConfig(false);
+        this._applyConfigToWorld(cfg);
         this._sim.startAttractMode(this._selectedFruitId);
         this._territoryRenderer.rebuildIfDirty(this._sim.grid, this._sim.contestants);
         this._inputCtrl.setGameplayEnabled(false);
         this._hud.setVisible(false);
-        this._menus.showStart(this._bestPercent);
+        this._syncAvailableFruitsToMenu();
+        this._syncHomeHubUI();
+        const best = this._store.getBestPercent(this._store.selectedModeId, this._store.selectedIslandId);
+        this._menus.showStart(best);
         if (this._previewStage) {
             this._previewStage.setSelectedFruit(this._selectedFruitId);
             this._previewStage.setActive(true);
@@ -343,16 +615,45 @@ export class GameBootstrap extends Component {
     }
 
     private _startPlayableMatch(): void {
+        this._closeAllModals();
         this._resetVisualPools();
+        this._simAccumulator = 0;
+        this._wallSparkTimer = 0;
+
+        let useBigger = false;
+        if (this._startBiggerArmed && this._store.spendCoins(START_BIGGER_COIN_COST)) {
+            useBigger = true;
+        }
+        this._startBiggerArmed = false;
+
+        const cfg = this._buildCurrentConfig(useBigger);
+        this._applyConfigToWorld(cfg);
+
         if (this._previewStage) {
             this._previewStage.setActive(false);
         }
-        this._sim.startMatch(this._selectedFruitId, 'You');
+
+        // Resolve RANDOM strictly across unlocked player heroes so unlock progression feels authentic
+        let spawnFruitId = this._selectedFruitId;
+        if (spawnFruitId === RANDOM_FRUIT_ID && this._catalog.length > 0) {
+            const unlockedIds = this._store.getUnlockedFruitIds(this._catalog.map((c) => c.id));
+            spawnFruitId = unlockedIds[Math.floor(Math.random() * unlockedIds.length)] ?? RANDOM_FRUIT_ID;
+        }
+
+        this._sim.startMatch(spawnFruitId, 'You');
         this._territoryRenderer.rebuildIfDirty(this._sim.grid, this._sim.contestants);
         this._inputCtrl.resetMatchInput();
         this._inputCtrl.setGameplayEnabled(true);
         this._menus.hideAll();
+        this._hud.setBestPercent(
+            this._store.getBestPercent(this._store.selectedModeId, this._store.selectedIslandId)
+        );
         this._hud.setVisible(true);
+
+        if (useBigger) {
+            this._hud.showToast('x2 BIGGER START ACTIVATED!', new Color(46, 198, 96, 240));
+        }
+
         if (this._sim.player) {
             this._cameraCtrl.snapTo(this._sim.player.x, this._sim.player.z);
             this._vfx.setCameraFocus(this._sim.player.x, this._sim.player.z);
@@ -360,8 +661,39 @@ export class GameBootstrap extends Component {
         this._publishQA(true);
     }
 
+    private _triggerPlayerOrb(): boolean {
+        if (this._sim.phase !== 'PLAYING') return false;
+        this._sound.unlock();
+        return this._sim.activatePlayerOrb();
+    }
+
+    private _showNextUnlockShowcase(): void {
+        const next = this._pendingUnlocks.shift();
+        if (!next) {
+            if (this._previewStage) {
+                this._previewStage.setSelectedFruit(this._selectedFruitId);
+                this._previewStage.setActive(this._menus.startRoot.active);
+            }
+            return;
+        }
+        const theme = this._catalog.find((t) => t.id === next.fruitId) ?? this._catalog[0];
+        if (!theme) return;
+
+        this._sound.playUnlockFanfare();
+        this._inputCtrl.vibrate(25);
+        if (this._previewStage) {
+            this._previewStage.setSelectedFruit(theme.id);
+            this._previewStage.setActive(true);
+        }
+        this._unlockModal.show(theme, next.questLabel, () => {
+            this._sound.playClick();
+            this._showNextUnlockShowcase();
+        });
+    }
+
     private _resetVisualPools(): void {
         this._trailRenderer.reset();
+        this._orbRenderer.reset();
         this._characterView.reset();
         this._vfx.clear();
         this._hud.clearNameTags();
@@ -373,11 +705,12 @@ export class GameBootstrap extends Component {
         }
         if (!this._worldBuilt) return;
 
+        const frameDt = Math.min(0.05, Math.max(0, dt));
         if (dt > 0.0001) {
             this._fpsSmooth += (Math.min(120, 1 / dt) - this._fpsSmooth) * 0.1;
         }
 
-        // 1. Apply desktop/mobile steering input
+        // 1. Sample steering input BEFORE fixed simulation sub-steps for crisp turn responsiveness
         if (this._sim.phase === 'PLAYING') {
             const desiredAngle = this._inputCtrl.sampleTargetAngle();
             if (desiredAngle !== null) {
@@ -385,14 +718,64 @@ export class GameBootstrap extends Component {
             }
         }
 
-        // 2. Advance pure game simulation & update camera focus first so culling uses fresh coordinates
-        this._sim.step(dt);
-        this._cameraCtrl.update(this._sim, dt);
+        // 2. Fixed-timestep 60Hz simulation loop + render interpolation factor
+        this._simAccumulator += frameDt;
+        let subSteps = 0;
+        while (this._simAccumulator >= FIXED_SIM_DT && subSteps < MAX_FIXED_SUBSTEPS) {
+            this._sim.step(FIXED_SIM_DT);
+            this._simAccumulator -= FIXED_SIM_DT;
+            subSteps++;
+        }
+        if (subSteps >= MAX_FIXED_SUBSTEPS && this._simAccumulator > FIXED_SIM_DT) {
+            this._simAccumulator = FIXED_SIM_DT * 0.5;
+        }
+        const renderAlpha = this._simAccumulator / FIXED_SIM_DT;
+
+        // 3. Camera focus update (interpolated!) so culling uses exact current view coordinates
+        this._cameraCtrl.update(this._sim, frameDt, renderAlpha);
         const camX = this._cameraCtrl.targetX;
         const camZ = this._cameraCtrl.targetZ;
         this._vfx.setCameraFocus(camX, camZ);
 
-        // 3. Handle emitted gameplay events (VFX, Audio, Toasts, Game Over / Victory)
+        // 4. Emit rhythmic Wall-Boost turbo sparks when player is surfing along the arena rim
+        const player = this._sim.player;
+        if (this._sim.phase === 'PLAYING' && player && player.alive && player.wallBoosting) {
+            this._wallSparkTimer += frameDt;
+            if (this._wallSparkTimer >= 0.09) {
+                this._wallSparkTimer = 0;
+                this._vfx.spawnWallSpark(player.x, player.z, player.angle);
+            }
+        } else {
+            this._wallSparkTimer = 0;
+        }
+
+        // 5. Handle emitted gameplay events (VFX, Audio, Haptics, Progression, Unlocks)
+        this._processSimEvents();
+
+        // 6. Sync all 3D visual renderers with renderAlpha interpolation & frustum culling
+        this._territoryRenderer.rebuildIfDirty(this._sim.grid, this._sim.contestants, frameDt);
+        this._trailRenderer.sync(this._sim.contestants, camX, camZ, renderAlpha);
+        this._orbRenderer.sync(this._sim.orbs, frameDt, camX, camZ);
+        this._characterView.sync(this._sim.contestants, this._sim.getLeaderId(), frameDt, camX, camZ, renderAlpha);
+        this._vfx.update(frameDt);
+        if (this._previewStage) {
+            this._previewStage.update(frameDt);
+        }
+
+        // 7. Update Paper.io 2 HUD
+        this._hud.update(
+            this._sim,
+            this._cameraCtrl,
+            this._inputCtrl.joystick,
+            this._inputCtrl.hasReceivedGameplayInput,
+            frameDt,
+            renderAlpha
+        );
+
+        this._publishQA();
+    }
+
+    private _processSimEvents(): void {
         const events = this._sim.consumeEvents();
         for (let i = 0; i < events.length; i++) {
             const e = events[i];
@@ -402,6 +785,9 @@ export class GameBootstrap extends Component {
                 this._vfx.spawnCaptureSplash(e.x, e.z, e.theme.territoryColor, e.deltaPercent);
                 if (e.isPlayer) {
                     this._sound.playCapture(e.deltaPercent);
+                    if (e.deltaPercent >= 0.8) {
+                        this._inputCtrl.vibrate(10);
+                    }
                     if (e.deltaPercent >= 0.4) {
                         const c = e.theme.territoryColor;
                         this._hud.showToast(`+${e.deltaPercent.toFixed(1)}% JUICY!`, new Color(c.r, c.g, c.b, 235));
@@ -409,58 +795,117 @@ export class GameBootstrap extends Component {
                 }
             } else if (e.type === 'ELIMINATED') {
                 this._vfx.spawnEliminationBurst(e.x, e.z, e.victimTheme.territoryColor);
+                if (e.stolenPercent > 0 && e.killerTheme) {
+                    this._vfx.spawnCaptureSplash(
+                        e.stolenCentroidX,
+                        e.stolenCentroidZ,
+                        e.killerTheme.territoryColor,
+                        e.stolenPercent
+                    );
+                }
                 if (e.killerIsPlayer) {
                     this._sound.playKill();
-                    this._hud.showToast(`SLICED ${e.victimName.toUpperCase()}!`, new Color(242, 68, 108, 240));
+                    this._inputCtrl.vibrate(24);
+                    const turfSuffix = e.stolenPercent >= 0.1 ? ` +${e.stolenPercent.toFixed(1)}% TURF!` : '!';
+                    this._hud.showToast(`SLICED ${e.victimName.toUpperCase()}${turfSuffix}`, new Color(242, 68, 108, 240));
                 }
-            } else if (e.type === 'GAME_OVER') {
-                this._sound.playGameOver();
-                this._saveBestIfHigher(e.peakPercent);
+            } else if (e.type === 'WALL_BOOST_ENTER') {
+                if (e.isPlayer) {
+                    this._sound.playWallBoost();
+                    this._inputCtrl.vibrate(12);
+                }
+            } else if (e.type === 'ORB_PICKUP') {
+                this._vfx.spawnOrbBurst(e.x, e.z, ORB_VFX_RGB[e.orbType]);
+                if (e.isPlayer) {
+                    this._sound.playOrbPickup();
+                    this._inputCtrl.vibrate(15);
+                    if (e.orbType === 'coin') {
+                        this._hud.showToast(`+${e.coins} BONUS COINS!`, new Color(242, 186, 18, 240));
+                    } else {
+                        const name = e.orbType === 'speed' ? 'TURBO' : e.orbType === 'shield' ? 'SHIELD' : 'FREEZE';
+                        this._hud.showToast(`${name} ORB READY! TAP SKILL`, new Color(46, 148, 248, 240));
+                    }
+                }
+            } else if (e.type === 'ORB_ACTIVATE') {
+                this._vfx.spawnOrbBurst(e.x, e.z, ORB_VFX_RGB[e.orbType]);
+                if (e.isPlayer) {
+                    this._sound.playOrbActivate();
+                    this._inputCtrl.vibrate(20);
+                    const msg =
+                        e.orbType === 'speed'
+                            ? 'TURBO BOOST ACTIVATED!'
+                            : e.orbType === 'shield'
+                              ? 'SHIELD BUBBLE ACTIVE!'
+                              : 'RIVALS FROZEN!';
+                    this._hud.showToast(msg, new Color(138, 86, 246, 240));
+                }
+            } else if (e.type === 'SHIELD_BLOCK') {
+                this._vfx.spawnOrbBurst(e.x, e.z, ORB_VFX_RGB.shield);
+                if (e.isPlayer) {
+                    this._sound.playShieldBlock();
+                    this._inputCtrl.vibrate(32);
+                    this._hud.showToast(`SHIELD BLOCKED ${e.attackerName.toUpperCase()}!`, new Color(28, 196, 248, 245));
+                }
+            } else if (e.type === 'MILESTONE') {
+                this._sound.playMilestone();
+                this._inputCtrl.vibrate(18);
+                const m = e.milestone;
+                const gemStr = m.gems > 0 ? ` +${m.gems}G` : '';
+                this._hud.showToast(`${m.threshold}% MILESTONE! +${m.coins}C${gemStr}`, new Color(246, 174, 24, 245));
+            } else if (e.type === 'GAME_OVER' || e.type === 'VICTORY') {
+                const isVictory = e.type === 'VICTORY';
+                if (isVictory) {
+                    this._sound.playVictory();
+                    this._inputCtrl.vibrate(35);
+                } else {
+                    this._sound.playGameOver();
+                    this._inputCtrl.vibrate(25);
+                }
+
+                const modeId = this._store.selectedModeId;
+                const islandId = this._store.selectedIslandId;
+                const summary = this._store.recordMatchResult({
+                    modeId,
+                    islandId,
+                    peakPercent: e.peakPercent,
+                    kills: e.kills,
+                    orbsUsed: e.orbsUsed,
+                    isVictory,
+                    bonusCoins: e.bonusCoins,
+                    bonusGems: e.bonusGems,
+                });
+
+                this._syncAvailableFruitsToMenu();
+                this._syncHomeHubUI();
                 this._inputCtrl.setGameplayEnabled(false);
                 this._hud.setVisible(false);
+
+                const modeLabel =
+                    modeId === 'islands'
+                        ? getArenaShapeMeta(islandId).name
+                        : getGameModeById(modeId).name;
+
                 this._menus.showEndScreen({
-                    isVictory: false,
+                    isVictory,
                     reason: e.reason,
                     peakPercent: e.peakPercent,
                     kills: e.kills,
                     survivedSec: e.survivedSec,
-                    bestPercent: this._bestPercent,
+                    bestPercent: summary.bestPercentForMode,
+                    coinsEarned: summary.coinsEarned,
+                    gemsEarned: summary.gemsEarned,
+                    isNewBest: summary.isNewBest,
+                    modeLabel,
                 });
-            } else if (e.type === 'VICTORY') {
-                this._sound.playVictory();
-                this._saveBestIfHigher(e.peakPercent);
-                this._inputCtrl.setGameplayEnabled(false);
-                this._hud.setVisible(false);
-                this._menus.showEndScreen({
-                    isVictory: true,
-                    reason: e.reason,
-                    peakPercent: e.peakPercent,
-                    kills: e.kills,
-                    survivedSec: e.survivedSec,
-                    bestPercent: this._bestPercent,
-                });
+
+                if (summary.newlyUnlocked.length > 0) {
+                    for (let k = 0; k < summary.newlyUnlocked.length; k++) {
+                        this._pendingUnlocks.push(summary.newlyUnlocked[k]);
+                    }
+                    this._showNextUnlockShowcase();
+                }
             }
         }
-
-        // 4. Sync all 3D visual renderers with camera-focus frustum culling
-        this._territoryRenderer.rebuildIfDirty(this._sim.grid, this._sim.contestants, dt);
-        this._trailRenderer.sync(this._sim.contestants, camX, camZ);
-        this._characterView.sync(this._sim.contestants, this._sim.getLeaderId(), dt, camX, camZ);
-        this._vfx.update(dt);
-        if (this._previewStage) {
-            this._previewStage.update(dt);
-        }
-
-        // 5. Update HUD overlays
-        this._hud.update(
-            this._sim,
-            this._cameraCtrl,
-            this._inputCtrl.joystick,
-            this._inputCtrl.hasReceivedGameplayInput,
-            dt
-        );
-
-        this._publishQA();
     }
 
     private _ensureMain3DCamera(scene: Node): Camera {
@@ -511,37 +956,10 @@ export class GameBootstrap extends Component {
             canvasNode.addChild(camNode);
             canvas.cameraComponent = uiCam;
         }
-        // Crucial: UI camera overlays cleanly on top of the 3D scene without wiping color buffer!
         uiCam.visibility = Layers.Enum.UI_2D;
         uiCam.clearFlags = Camera.ClearFlag.DEPTH_ONLY;
         uiCam.priority = 10;
         return canvasNode;
-    }
-
-    private _loadBestScore(): number {
-        try {
-            if (typeof localStorage !== 'undefined') {
-                const raw = localStorage.getItem(BEST_SCORE_STORAGE_KEY);
-                const val = raw ? parseFloat(raw) : 0;
-                return Number.isFinite(val) ? val : 0;
-            }
-        } catch {
-            // ignore
-        }
-        return 0;
-    }
-
-    private _saveBestIfHigher(pct: number): void {
-        if (pct > this._bestPercent) {
-            this._bestPercent = pct;
-            try {
-                if (typeof localStorage !== 'undefined') {
-                    localStorage.setItem(BEST_SCORE_STORAGE_KEY, pct.toFixed(1));
-                }
-            } catch {
-                // ignore
-            }
-        }
     }
 
     private _publishQA(forceRefreshCollections: boolean = false): void {
@@ -556,6 +974,10 @@ export class GameBootstrap extends Component {
                 selectedFruit: this._selectedFruitId,
                 activePlayerFruit: null,
                 activeBotFruits: [],
+                mode: this._store.selectedModeId,
+                island: this._store.selectedIslandId,
+                coins: this._store.coins,
+                gems: this._store.gems,
                 fps: 60,
                 player: null,
                 aliveBots: 0,
@@ -579,6 +1001,10 @@ export class GameBootstrap extends Component {
                         }
                     },
                     cycleFruit: (delta: number) => this._menus.cycleFruit(delta),
+                    selectMode: (modeId: GameModeId, islandId?: ArenaShapeId) => {
+                        this._selectModeAndIsland(modeId, islandId);
+                    },
+                    activateOrb: () => this._triggerPlayerOrb(),
                     forceSelfEliminate: () => {
                         if (this._sim.player && this._sim.player.alive) {
                             this._sim.eliminateContestant(this._sim.player, null, 'Sliced into your own juice trail!');
@@ -593,6 +1019,10 @@ export class GameBootstrap extends Component {
         t.ready = this._ready;
         t.phase = this._sim.phase;
         t.selectedFruit = this._selectedFruitId;
+        t.mode = this._store.selectedModeId;
+        t.island = this._store.selectedIslandId;
+        t.coins = this._store.coins;
+        t.gems = this._store.gems;
         t.fps = Math.round(this._fpsSmooth);
 
         const loadedCount = this._characterView ? this._characterView.loadedModelCount : 0;
@@ -614,6 +1044,8 @@ export class GameBootstrap extends Component {
             ps.territoryPercent = Math.round(p.territoryPercent * 100) / 100;
             ps.peakPercent = Math.round(p.peakPercent * 100) / 100;
             ps.kills = p.kills;
+            ps.wallBoosting = p.wallBoosting;
+            ps.storedOrb = p.storedOrb;
             t.player = ps;
             t.activePlayerFruit = p.theme.id;
         } else {
@@ -655,10 +1087,8 @@ export class GameBootstrap extends Component {
     private _applyResponsiveResolution(): void {
         const sz = screen.windowSize;
         if (sz.width < sz.height) {
-            // Mobile Portrait: logical width 440 keeps top-left stats + top-right leaderboard completely non-overlapping
             view.setDesignResolutionSize(440, 920, ResolutionPolicy.FIXED_WIDTH);
         } else {
-            // Desktop / Landscape: crisp 640 logical height with full edge-to-edge width
             view.setDesignResolutionSize(960, 640, ResolutionPolicy.FIXED_HEIGHT);
         }
         if (this._splash && !this._splash.isFinished) {
@@ -668,16 +1098,22 @@ export class GameBootstrap extends Component {
 
     protected onDestroy(): void {
         screen.off('window-resize', this._applyResponsiveResolution, this);
+        if (this._sound) this._sound.destroy();
         if (this._inputCtrl) this._inputCtrl.destroy();
         if (this._splash) {
             this._splash.destroy();
             this._splash = null;
         }
+        if (this._unlockModal) this._unlockModal.destroy();
+        if (this._settingsModal) this._settingsModal.destroy();
+        if (this._heroesModal) this._heroesModal.destroy();
+        if (this._modesModal) this._modesModal.destroy();
         if (this._hud) this._hud.destroy();
         if (this._menus) this._menus.destroy();
         if (this._vfx) this._vfx.destroy();
         if (this._previewStage) this._previewStage.destroy();
         if (this._characterView) this._characterView.destroy();
+        if (this._orbRenderer) this._orbRenderer.destroy();
         if (this._trailRenderer) this._trailRenderer.destroy();
         if (this._territoryRenderer) this._territoryRenderer.destroy();
         if (this._arenaEnv) this._arenaEnv.destroy();

@@ -1,3 +1,4 @@
+import { ARENA_SHAPES, ArenaShapeId, isInsideArenaShape, sampleArenaBoundaryPoints } from '../assets/scripts/config/ArenaShapes';
 import {
     RANDOM_FRUIT_ID,
     buildFruitCatalog,
@@ -7,10 +8,12 @@ import {
     resolveFruitNameFromAsset,
 } from '../assets/scripts/config/FruitCatalog';
 import { GameConfig } from '../assets/scripts/config/GameConfig';
+import { GAME_MODES, buildModeConfig } from '../assets/scripts/config/GameModes';
 import { TerritoryGrid, CELL_EMPTY, CELL_OUTSIDE } from '../assets/scripts/core/TerritoryGrid';
 import { CombatResolver } from '../assets/scripts/core/CombatResolver';
-import { GameSimulation } from '../assets/scripts/core/GameSimulation';
+import { GameSimulation, MATCH_MILESTONES } from '../assets/scripts/core/GameSimulation';
 import { SeededRandom } from '../assets/scripts/core/MathUtils';
+import { PlayerProgressStore, StorageBackend } from '../assets/scripts/data/PlayerProgressStore';
 
 const assert = {
     ok(cond: unknown, msg?: string): void {
@@ -102,12 +105,18 @@ test('4. Capturing over enemy territory steals cells and detects fully swallowed
     assert.equal(grid.getOwnerCellCount(2), 0, 'Swallowed enemy must have 0 cells left');
 });
 
-test('5. Trail-cutting eliminates opponent, clears territory, credits kill, and removes from leaderboard', () => {
+test('5. Trail-cutting eliminates opponent, transfers their territory to killer, credits kill, and removes from leaderboard', () => {
     const sim = new GameSimulation({ ...GameConfig, BOT_COUNT: 1 }, new SeededRandom(42));
     sim.startMatch('strawberry', 'Player');
     const player = sim.player!;
     const bot = sim.contestants.find((c) => c.isBot)!;
     assert.ok(player && bot && player.alive && bot.alive);
+
+    const playerCellsBefore = sim.grid.getOwnerCellCount(player.id);
+    const botCellsBefore = sim.grid.getOwnerCellCount(bot.id);
+    assert.ok(botCellsBefore > 0, 'Bot must own starting territory');
+    const botHomeCell = sim.grid.worldToGrid(bot.homeX, bot.homeZ);
+    assert.equal(sim.grid.getOwnerAt(botHomeCell.gx, botHomeCell.gz), bot.id, 'Bot home center must belong to bot');
 
     // Place bot outside its own base & lay its exposed trail segment directly ahead of player (North of player)
     const pCoord = sim.grid.worldToGrid(player.x, player.z);
@@ -124,15 +133,32 @@ test('5. Trail-cutting eliminates opponent, clears territory, credits kill, and 
     bot.outside = true;
     player.angle = -Math.PI / 2;
     player.targetAngle = -Math.PI / 2;
+    sim.consumeEvents();
 
+    let stolenPctFromEvent = 0;
     for (let step = 0; step < 30; step++) {
         sim.step(1 / 60);
+        for (const ev of sim.consumeEvents()) {
+            if (ev.type === 'ELIMINATED' && ev.victimId === bot.id) {
+                stolenPctFromEvent = ev.stolenPercent;
+            }
+        }
     }
 
     assert.equal(bot.alive, false, 'Bot must be eliminated when player slices its trail');
     assert.equal(player.alive, true, 'Player slicing enemy trail must survive');
     assert.equal(player.kills, 1, 'Player must gain 1 kill');
-    assert.equal(sim.grid.getOwnerCellCount(bot.id), 0, 'Eliminated bot territory must be cleared immediately');
+    assert.equal(sim.grid.getOwnerCellCount(bot.id), 0, 'Eliminated bot must have 0 territory left');
+    assert.ok(
+        sim.grid.getOwnerCellCount(player.id) >= playerCellsBefore + botCellsBefore,
+        `Killer must claim all victim territory (expected >= ${playerCellsBefore + botCellsBefore}, got ${sim.grid.getOwnerCellCount(player.id)})`
+    );
+    assert.equal(
+        sim.grid.getOwnerAt(botHomeCell.gx, botHomeCell.gz),
+        player.id,
+        'Victim home territory cells must now belong to the killer'
+    );
+    assert.ok(stolenPctFromEvent > 0, 'ELIMINATED event must report stolenPercent > 0');
     const lb = sim.getLeaderboard(5);
     assert.ok(!lb.some((e) => e.id === bot.id), 'Dead bot must NOT appear in leaderboard');
 });
@@ -428,6 +454,302 @@ test('14. GameSimulation caches leaderId & leaderboard accurately via stateVersi
     const lb3 = sim.getLeaderboard(5);
     assert.ok(lb3 !== lb1, 'Leaderboard cache must refresh when stateVersion changes');
     assert.equal(sim.getLeaderId(), p.id, 'Player with largest territory must become cached leaderId');
+});
+
+test('15. Wall-Edge Speed Boost activates near rim on Circle & Starfruit and decays away from wall', () => {
+    const shapes: ArenaShapeId[] = ['circle', 'starfruit'];
+    for (const shape of shapes) {
+        const cfg = buildModeConfig(shape === 'circle' ? 'classic' : 'islands', shape);
+        const sim = new GameSimulation(cfg, new SeededRandom(1501));
+        sim.startMatch('strawberry', 'You');
+        const p = sim.player!;
+
+        // Clear bots so player has unobstructed coastal path
+        for (const c of sim.contestants) {
+            if (c.isBot) c.alive = false;
+        }
+
+        // Verify wallDistGrid distance is large at center and tiny near boundary
+        const centerCell = sim.grid.worldToGrid(0, 0);
+        assert.ok(sim.grid.getWallDistanceCells(centerCell.gx, centerCell.gz) > cfg.WALL_BOOST_CELLS);
+
+        // Place player right beside the western coastline heading North (tangent to wall)
+        let edgeGx = 0;
+        const midGz = Math.floor(sim.grid.size / 2);
+        for (let gx = 0; gx < sim.grid.size; gx++) {
+            if (sim.grid.isPlayableCell(gx, midGz)) {
+                edgeGx = gx + 2;
+                break;
+            }
+        }
+        const edgeW = sim.grid.gridToWorld(edgeGx, midGz);
+        p.x = edgeW.wx;
+        p.z = edgeW.wz;
+        p.prevX = p.x;
+        p.prevZ = p.z;
+        p.angle = -Math.PI / 2;
+        p.targetAngle = -Math.PI / 2;
+        sim.consumeEvents();
+
+        let sawWallBoostEvent = false;
+        for (let i = 0; i < 30; i++) {
+            sim.step(1 / 60);
+            for (const ev of sim.consumeEvents()) {
+                if (ev.type === 'WALL_BOOST_ENTER' && ev.isPlayer) {
+                    sawWallBoostEvent = true;
+                }
+            }
+        }
+        assert.ok(p.wallBoosting, `${shape}: player near coastline must enter wallBoosting state`);
+        assert.ok(sawWallBoostEvent, `${shape}: WALL_BOOST_ENTER event should emit for player`);
+        assert.ok(
+            p.speedMultiplier > 1.24 && p.speedMultiplier <= cfg.WALL_BOOST_MULTIPLIER + 0.001,
+            `${shape}: speedMultiplier should ramp toward ${cfg.WALL_BOOST_MULTIPLIER}, got ${p.speedMultiplier}`
+        );
+
+        // Move player back to center and ensure speed multiplier decays cleanly back to 1.0
+        p.x = 0;
+        p.z = 0;
+        p.prevX = 0;
+        p.prevZ = 0;
+        p.angle = 0;
+        p.targetAngle = 0;
+        for (let i = 0; i < 60; i++) {
+            sim.step(1 / 60);
+        }
+        assert.equal(p.wallBoosting, false, `${shape}: player at center must not wallBoost`);
+        assert.ok(p.speedMultiplier < 1.05, `${shape}: speedMultiplier must decay back near 1.0, got ${p.speedMultiplier}`);
+    }
+});
+
+test('16. All 4 Shaped Islands (circle, starfruit, crescent, twin_lagoon) stay playable & watertight', () => {
+    for (const shapeMeta of ARENA_SHAPES) {
+        assert.ok(isInsideArenaShape(shapeMeta.id, 0, 0), `${shapeMeta.id} must include center (0,0)`);
+        const cfg = buildModeConfig('islands', shapeMeta.id);
+        const grid = new TerritoryGrid(cfg);
+        assert.ok(grid.totalPlayableCells > 15000, `${shapeMeta.id} must have substantial playable area`);
+
+        const boundary = sampleArenaBoundaryPoints(shapeMeta.id, cfg.ARENA_RADIUS_WORLD, 96);
+        assert.equal(boundary.length, 96);
+        for (const pt of boundary) {
+            assert.ok(Number.isFinite(pt.x) && Number.isFinite(pt.z));
+        }
+
+        // Run 240 ticks of live simulation on each island shape and verify everyone stays inside playable bounds
+        const sim = new GameSimulation(cfg, new SeededRandom(1600 + shapeMeta.id.length));
+        sim.startMatch('orange', 'You');
+        for (let tick = 0; tick < 240; tick++) {
+            sim.step(1 / 60);
+        }
+        for (const c of sim.contestants) {
+            if (!c.alive) continue;
+            const cell = sim.grid.worldToGrid(c.x, c.z);
+            assert.ok(
+                sim.grid.isPlayableCell(cell.gx, cell.gz),
+                `${shapeMeta.id}: alive contestant ${c.name} drifted outside playable mask at (${cell.gx},${cell.gz})`
+            );
+        }
+    }
+});
+
+test('17. All 5 Game Modes & Teams Mode friendly-fire immunity and shared territory', () => {
+    for (const mode of GAME_MODES) {
+        const cfg = buildModeConfig(mode.id, 'starfruit');
+        const sim = new GameSimulation(cfg, new SeededRandom(1700));
+        sim.startMatch('apple', 'You');
+        for (let i = 0; i < 60; i++) {
+            sim.step(1 / 60);
+        }
+        assert.ok(sim.contestants.length >= 6, `${mode.id} must spawn rivals`);
+    }
+
+    // Deep-verify Teams mode: teammates share territoryOwnerId & cannot slice each other
+    const teamsCfg = buildModeConfig('teams');
+    const sim = new GameSimulation(teamsCfg, new SeededRandom(1777));
+    sim.startMatch('strawberry', 'You');
+    const player = sim.player!;
+    const teammate = sim.contestants.find((c) => c.isBot && c.teamId === player.teamId)!;
+    const enemy = sim.contestants.find((c) => c.isBot && c.teamId !== player.teamId)!;
+    assert.ok(teammate && enemy, 'Teams mode must have both teammates and enemies');
+    assert.equal(player.territoryOwnerId, teammate.territoryOwnerId, 'Teammates must share territoryOwnerId');
+    assert.ok(player.territoryOwnerId !== enemy.territoryOwnerId, 'Enemies must have distinct territoryOwnerId');
+
+    // Place a player trail cell and drive teammate cleanly across it -> NO friendly-fire elimination!
+    const cell = sim.grid.worldToGrid(player.x + 2, player.z);
+    sim.grid.setTrailCell(sim.grid.indexOf(cell.gx, cell.gz), player.id);
+    player.outside = true;
+    const startW = sim.grid.gridToWorld(cell.gx - 1, cell.gz);
+    teammate.x = startW.wx;
+    teammate.z = startW.wz;
+    teammate.prevGx = cell.gx - 1;
+    teammate.prevGz = cell.gz;
+    teammate.angle = 0;
+    teammate.targetAngle = 0;
+
+    sim.consumeEvents();
+    for (let i = 0; i < 4; i++) sim.step(1 / 60);
+    assert.equal(player.alive, true, 'Teammate crossing player trail must NOT eliminate player');
+
+    // When a teammate dies, team territory must stay intact (only victim trail is cleared)
+    const teamCellsBefore = sim.grid.getOwnerCellCount(player.territoryOwnerId);
+    sim.eliminateContestant(teammate, enemy, 'Enemy sliced teammate');
+    assert.equal(teammate.alive, false);
+    assert.equal(
+        sim.grid.getOwnerCellCount(player.territoryOwnerId),
+        teamCellsBefore,
+        'Teammate death in Teams mode must preserve shared team territory'
+    );
+});
+
+test('18. Power-Up Orbs (Speed, Shield blocks 1 slice, Freeze slows rivals, Coin) & Milestones', () => {
+    const sim = new GameSimulation(GameConfig, new SeededRandom(1800));
+    sim.startMatch('lemon', 'You');
+    const p = sim.player!;
+    const bot = sim.contestants.find((c) => c.isBot && c.alive)!;
+
+    // 1. Coin orb grants immediate bonus coins
+    sim.spawnOrbAt('coin', p.x, p.z);
+    sim.step(1 / 60);
+    let sawCoinPickup = false;
+    for (const ev of sim.consumeEvents()) {
+        if (ev.type === 'ORB_PICKUP' && ev.orbType === 'coin' && ev.coins > 0) sawCoinPickup = true;
+    }
+    assert.ok(sawCoinPickup, 'Coin orb pickup must emit ORB_PICKUP with coins');
+
+    // 2. Speed orb stores & activates speedOrbTimer
+    sim.spawnOrbAt('speed', p.x, p.z);
+    sim.step(1 / 60);
+    assert.equal(p.storedOrb, 'speed', 'Picking up speed orb must store it in slot');
+    assert.equal(sim.activatePlayerOrb(), true, 'activatePlayerOrb must activate stored orb');
+    assert.ok(p.speedOrbTimer > 3.0, 'Activating speed orb must set speedOrbTimer');
+    assert.equal(p.orbsUsed, 2, 'orbsUsed counter must increment for coin pickup + speed orb activation');
+
+    // 3. Freeze orb slows nearby alive rivals
+    bot.x = p.x + 6;
+    bot.z = p.z;
+    sim.spawnOrbAt('freeze', p.x, p.z);
+    sim.step(1 / 60);
+    assert.equal(sim.activatePlayerOrb(), true);
+    assert.ok(bot.freezeTimer > 2.5, 'Activating freeze orb must freeze nearby enemy bots');
+
+    // 4. Shield orb absorbs 1 enemy trail cut instead of killing player
+    sim.spawnOrbAt('shield', p.x, p.z);
+    sim.step(1 / 60);
+    assert.equal(sim.activatePlayerOrb(), true);
+    assert.ok(p.shieldTimer > 4.0, 'Activating shield orb must enable shieldTimer');
+
+    // Place player outside own territory and surround bot with player's trail cells so any bot step crosses it
+    const pOutGx = sim.grid.centerCell + 35;
+    const pOutGz = sim.grid.centerCell;
+    const outW = sim.grid.gridToWorld(pOutGx, pOutGz);
+    p.x = outW.wx;
+    p.z = outW.wz;
+    p.prevX = p.x;
+    p.prevZ = p.z;
+    p.prevGx = pOutGx;
+    p.prevGz = pOutGz;
+    p.angle = 0;
+    p.targetAngle = 0;
+    p.outside = true;
+    const bc = sim.grid.worldToGrid(outW.wx - 3, outW.wz);
+    const botW = sim.grid.gridToWorld(bc.gx, bc.gz);
+    bot.x = botW.wx;
+    bot.z = botW.wz;
+    bot.prevGx = bc.gx;
+    bot.prevGz = bc.gz;
+    bot.freezeTimer = 0;
+    for (let dz = -2; dz <= 2; dz++) {
+        for (let dx = -2; dx <= 2; dx++) {
+            if (dx === 0 && dz === 0) continue;
+            sim.grid.setTrailCell(sim.grid.indexOf(bc.gx + dx, bc.gz + dz), p.id);
+        }
+    }
+    sim.consumeEvents();
+    let shieldBlocked = false;
+    for (let i = 0; i < 8; i++) {
+        sim.step(1 / 60);
+        if (sim.consumeEvents().some((e) => e.type === 'SHIELD_BLOCK' && e.isPlayer)) {
+            shieldBlocked = true;
+            break;
+        }
+    }
+
+    assert.equal(p.alive, true, 'Active shield orb must save player from fatal trail slice');
+    assert.equal(p.shieldTimer, 0, 'Shield must be consumed after blocking a slice');
+    assert.ok(shieldBlocked, 'SHIELD_BLOCK event must be emitted');
+
+    // 5. Milestone emission at 15% threshold (stamp a ~19% disk & force a capture refresh)
+    const center = sim.grid.worldToGrid(0, 0);
+    sim.grid.stampCircle(center.gx, center.gz, 62, p.territoryOwnerId);
+    const homeW = sim.grid.gridToWorld(center.gx, center.gz);
+    p.x = homeW.wx;
+    p.z = homeW.wz;
+    p.outside = true;
+    sim.grid.setTrailCell(sim.grid.indexOf(center.gx + 1, center.gz), p.id);
+    sim.step(1 / 60);
+    assert.ok((sim.reachedMilestoneMask & 1) !== 0, 'First milestone (15%) bit must be set');
+});
+
+test('19. PlayerProgressStore persists Coins/Gems/Settings and unlocks heroes via quests & coins', () => {
+    const mem = new Map<string, string>();
+    const storage: StorageBackend = {
+        getItem: (k) => mem.get(k) ?? null,
+        setItem: (k, v) => mem.set(k, v),
+    };
+
+    const store = new PlayerProgressStore(storage);
+    // Starters unlocked, others locked
+    assert.equal(store.isFruitUnlocked('strawberry'), true);
+    assert.equal(store.isFruitUnlocked('orange'), true);
+    assert.equal(store.isFruitUnlocked('apple'), true);
+    assert.equal(store.isFruitUnlocked('lemon'), false);
+    assert.equal(store.isFruitUnlocked('grape'), false);
+
+    // Record 2 matches -> unlocks lemon (Play 2 games), watermelon (Reach 10%), grape (Slice 3)
+    const r1 = store.recordMatchResult({
+        modeId: 'classic',
+        islandId: 'starfruit',
+        peakPercent: 12.5,
+        kills: 3,
+        orbsUsed: 1,
+        isVictory: false,
+    });
+    assert.ok(r1.coinsEarned > 40);
+    assert.equal(r1.isNewBest, true);
+    assert.ok(r1.newlyUnlocked.some((u) => u.fruitId === 'watermelon'), '12.5% peak must unlock watermelon');
+    assert.ok(r1.newlyUnlocked.some((u) => u.fruitId === 'grape'), '3 kills must unlock grape');
+
+    const r2 = store.recordMatchResult({
+        modeId: 'islands',
+        islandId: 'crescent',
+        peakPercent: 18.0,
+        kills: 1,
+        orbsUsed: 2,
+        isVictory: false,
+    });
+    assert.ok(r2.newlyUnlocked.some((u) => u.fruitId === 'lemon'), '2 games played must unlock lemon');
+    assert.ok(r2.newlyUnlocked.some((u) => u.fruitId === 'peach'), '3 total orbs must unlock peach');
+    assert.ok(r2.newlyUnlocked.some((u) => u.fruitId === 'pear'), '2 modes played must unlock pear');
+
+    // Coin purchase unlock for pineapple
+    store.addCurrency(600, 3);
+    assert.equal(store.isFruitUnlocked('pineapple'), false);
+    assert.equal(store.unlockFruitWithCoins('pineapple'), true);
+    assert.equal(store.isFruitUnlocked('pineapple'), true);
+
+    // Settings + Reload persistence check
+    store.updateSettings({ controlStyle: 'fixed', quality: 'balanced', bgm: true });
+    store.setSelection('pineapple', 'islands', 'twin_lagoon');
+
+    const reloaded = new PlayerProgressStore(storage);
+    assert.equal(reloaded.selectedFruitId, 'pineapple');
+    assert.equal(reloaded.selectedModeId, 'islands');
+    assert.equal(reloaded.selectedIslandId, 'twin_lagoon');
+    assert.equal(reloaded.settings.controlStyle, 'fixed');
+    assert.equal(reloaded.settings.quality, 'balanced');
+    assert.equal(reloaded.settings.bgm, true);
+    assert.equal(reloaded.isFruitUnlocked('pineapple'), true);
+    assert.equal(reloaded.getBestPercent('islands', 'crescent'), 18.0);
 });
 
 console.log(`\nALL ${passed}/${passed} CORE SIMULATION TESTS PASSED!`);

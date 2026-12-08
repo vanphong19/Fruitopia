@@ -2,7 +2,6 @@ import { Color, Material, Mesh, MeshRenderer, Node, Vec3, utils } from 'cc';
 import { IGameConfig } from '../config/GameConfig';
 import { ContestantState, Vec2XZ } from '../core/GameSimulation';
 
-// Pre-allocated dynamic mesh capacity (supports ~2,000 combined outer + gloss ribbon points in 1 draw call)
 const MAX_VERTS = 8192;
 const MAX_INDICES = 24576;
 
@@ -16,32 +15,31 @@ interface CachedTrailSig {
     pointCount: number;
     headX: number;
     headZ: number;
+    boosted: boolean;
 }
 
 /**
  * Renders ALL visible contestants' glossy 3D fruit-juice trails (outer ribbon + white center gloss)
  * in ONE single draw call using a pre-allocated dynamic Mesh (`createDynamicMesh` + `updateSubMesh`).
- * - ZERO per-frame GPU Mesh allocations or destroys (eliminates WebGL/GLES VBO/IBO driver stalls)
- * - ZERO per-frame JS array/object allocations
- * - Single-sided +Y upward winding (cuts trail triangle count by 50%)
- * - Frustum-bounds visibility culling skips far-offscreen bot trails
+ * Fruitopia 2.0 enhancements:
+ * - Fixed-timestep interpolated head position (`renderAlpha`) eliminates micro-gaps behind fast-moving fruits
+ * - Wall-Boost / Speed-Orb glow widens & brightens the trail sheen automatically
+ * - Team-color aware (`c.territoryTheme.trailColor`)
  */
 export class TrailRenderer {
     public readonly root: Node;
-    private readonly _config: IGameConfig;
+    private _config: IGameConfig;
     private readonly _meshNode: Node;
     private readonly _mr: MeshRenderer;
     private readonly _material: Material;
     private readonly _mesh: Mesh;
 
-    // Pre-allocated typed buffers written in-place each time visible trails move
     private readonly _positions: Float32Array = new Float32Array(MAX_VERTS * 3);
     private readonly _colors: Float32Array = new Float32Array(MAX_VERTS * 4);
     private readonly _indices: Uint16Array = new Uint16Array(MAX_INDICES);
     private readonly _minPos: Vec3 = new Vec3(-1, 0, -1);
     private readonly _maxPos: Vec3 = new Vec3(1, 0.2, 1);
 
-    // Scratch arrays reused across frames (zero GC)
     private readonly _visibleScratch: ContestantState[] = [];
     private readonly _lastSigs: CachedTrailSig[] = [];
     private _lastVisibleCount: number = 0;
@@ -55,13 +53,12 @@ export class TrailRenderer {
         this._material = new Material();
         this._material.initialize({
             effectName: 'builtin-unlit',
-            technique: 1, // transparent
+            technique: 1,
             defines: { USE_VERTEX_COLOR: true },
         });
         this._material.setProperty('mainColor', new Color(255, 255, 255, 255));
 
         this._mesh = new Mesh();
-        // Seed initial attribute layout (ATTR_POSITION + ATTR_COLOR + 16-bit indices) with a tiny degenerate tri
         utils.MeshUtils.createDynamicMesh(
             0,
             {
@@ -88,11 +85,18 @@ export class TrailRenderer {
         this.root.addChild(this._meshNode);
     }
 
+    public applyConfig(config: IGameConfig): void {
+        this._config = config;
+        this._forceRebuild = true;
+    }
+
     public sync(
         contestants: readonly ContestantState[],
         camTargetX?: number,
-        camTargetZ?: number
+        camTargetZ?: number,
+        renderAlpha: number = 1.0
     ): void {
+        const a = renderAlpha < 0 ? 0 : renderAlpha > 1 ? 1 : renderAlpha;
         const useCull = camTargetX !== undefined && camTargetZ !== undefined;
         const vis = this._visibleScratch;
         vis.length = 0;
@@ -115,18 +119,21 @@ export class TrailRenderer {
             return;
         }
 
-        // Check whether any visible trail grew, switched theme, or moved meaningfully
         let dirty = this._forceRebuild || vis.length !== this._lastVisibleCount || !this._meshNode.active;
         if (!dirty) {
             for (let i = 0; i < vis.length; i++) {
                 const c = vis[i];
                 const sig = this._lastSigs[i];
-                const movedSq = (c.x - sig.headX) * (c.x - sig.headX) + (c.z - sig.headZ) * (c.z - sig.headZ);
+                const hx = c.prevX + (c.x - c.prevX) * a;
+                const hz = c.prevZ + (c.z - c.prevZ) * a;
+                const boosted = c.wallBoosting || c.speedOrbTimer > 0;
+                const movedSq = (hx - sig.headX) * (hx - sig.headX) + (hz - sig.headZ) * (hz - sig.headZ);
                 if (
                     sig.id !== c.id ||
                     sig.pointCount !== c.trailPoints.length ||
-                    sig.themeId !== c.theme.id ||
-                    movedSq > 0.004
+                    sig.themeId !== c.territoryTheme.id ||
+                    sig.boosted !== boosted ||
+                    movedSq > 0.0025
                 ) {
                     dirty = true;
                     break;
@@ -136,35 +143,37 @@ export class TrailRenderer {
 
         if (!dirty) return;
 
-        // Record latest signatures
         this._lastVisibleCount = vis.length;
         for (let i = 0; i < vis.length; i++) {
             const c = vis[i];
+            const hx = c.prevX + (c.x - c.prevX) * a;
+            const hz = c.prevZ + (c.z - c.prevZ) * a;
+            const boosted = c.wallBoosting || c.speedOrbTimer > 0;
             if (i >= this._lastSigs.length) {
                 this._lastSigs.push({
                     id: c.id,
-                    themeId: c.theme.id,
+                    themeId: c.territoryTheme.id,
                     pointCount: c.trailPoints.length,
-                    headX: c.x,
-                    headZ: c.z,
+                    headX: hx,
+                    headZ: hz,
+                    boosted,
                 });
             } else {
                 const sig = this._lastSigs[i];
                 sig.id = c.id;
-                sig.themeId = c.theme.id;
+                sig.themeId = c.territoryTheme.id;
                 sig.pointCount = c.trailPoints.length;
-                sig.headX = c.x;
-                sig.headZ = c.z;
+                sig.headX = hx;
+                sig.headZ = hz;
+                sig.boosted = boosted;
             }
         }
         this._forceRebuild = false;
 
-        // Compute stride if total points across all visible trails ever approach buffer limit
         let totalRawPts = 0;
         for (let i = 0; i < vis.length; i++) {
             totalRawPts += vis[i].trailPoints.length + 1;
         }
-        // Each point emits 2 vertices for outer + 2 vertices for gloss = 4 vertices
         const maxPointsBudget = Math.floor(MAX_VERTS / 4) - vis.length * 2;
         const pointStride = totalRawPts > maxPointsBudget ? Math.ceil(totalRawPts / Math.max(1, maxPointsBudget)) : 1;
 
@@ -175,22 +184,27 @@ export class TrailRenderer {
         let minZ = Number.POSITIVE_INFINITY;
         let maxZ = Number.NEGATIVE_INFINITY;
 
-        const halfW = this._config.TRAIL_HALF_WIDTH;
-        const glossHalfW = halfW * 0.34;
+        const baseHalfW = this._config.TRAIL_HALF_WIDTH;
         const inv255 = 1 / 255;
 
         // Pass 1: All outer juice ribbons (y = 0.075)
         for (let i = 0; i < vis.length; i++) {
             const c = vis[i];
-            const tc = c.theme.trailColor;
+            const boosted = c.wallBoosting || c.speedOrbTimer > 0;
+            const halfW = boosted ? baseHalfW * 1.12 : baseHalfW;
+            const hx = c.prevX + (c.x - c.prevX) * a;
+            const hz = c.prevZ + (c.z - c.prevZ) * a;
+            const tc = c.territoryTheme.trailColor;
             const res = this._appendRibbon(
                 c,
+                hx,
+                hz,
                 halfW,
                 0.075,
                 tc.r * inv255,
                 tc.g * inv255,
                 tc.b * inv255,
-                215 * inv255,
+                (boosted ? 235 : 215) * inv255,
                 pointStride,
                 vCount,
                 iCount
@@ -205,17 +219,23 @@ export class TrailRenderer {
             }
         }
 
-        // Pass 2: All white glossy center streaks strictly on top (y = 0.092)
+        // Pass 2: All white/aqua glossy center streaks strictly on top (y = 0.092)
         for (let i = 0; i < vis.length; i++) {
             const c = vis[i];
+            const boosted = c.wallBoosting || c.speedOrbTimer > 0;
+            const glossW = baseHalfW * (boosted ? 0.46 : 0.34);
+            const hx = c.prevX + (c.x - c.prevX) * a;
+            const hz = c.prevZ + (c.z - c.prevZ) * a;
             const res = this._appendRibbon(
                 c,
-                glossHalfW,
+                hx,
+                hz,
+                glossW,
                 0.092,
+                boosted ? 0.92 : 1.0,
                 1.0,
                 1.0,
-                1.0,
-                130 * inv255,
+                (boosted ? 195 : 135) * inv255,
                 pointStride,
                 vCount,
                 iCount
@@ -229,8 +249,9 @@ export class TrailRenderer {
             return;
         }
 
-        this._minPos.set(minX - halfW, 0.05, minZ - halfW);
-        this._maxPos.set(maxX + halfW, 0.14, maxZ + halfW);
+        const boundPad = baseHalfW * 1.25;
+        this._minPos.set(minX - boundPad, 0.05, minZ - boundPad);
+        this._maxPos.set(maxX + boundPad, 0.14, maxZ + boundPad);
 
         this._mesh.updateSubMesh(0, {
             positions: this._positions.subarray(0, vCount * 3),
@@ -259,7 +280,6 @@ export class TrailRenderer {
         }
         const pts = c.trailPoints;
         const len = pts.length;
-        // Sample every 4th trail point + start point so long trails entering view are never culled
         const step = len > 16 ? 4 : 1;
         for (let i = 0; i < len; i += step) {
             const dx = pts[i].x - camX;
@@ -271,7 +291,6 @@ export class TrailRenderer {
         return false;
     }
 
-    // Reused return record to avoid per-trail object allocations
     private readonly _appendOut = {
         vCount: 0,
         iCount: 0,
@@ -284,6 +303,8 @@ export class TrailRenderer {
 
     private _appendRibbon(
         c: ContestantState,
+        headX: number,
+        headZ: number,
         halfWidth: number,
         y: number,
         r: number,
@@ -306,7 +327,7 @@ export class TrailRenderer {
         const rawLen = pts.length;
         const last = pts[rawLen - 1];
         const appendHead =
-            !last || (c.x - last.x) * (c.x - last.x) + (c.z - last.z) * (c.z - last.z) > 0.002;
+            !last || (headX - last.x) * (headX - last.x) + (headZ - last.z) * (headZ - last.z) > 0.002;
         const totalN = rawLen + (appendHead ? 1 : 0);
 
         const out = this._appendOut;
@@ -337,10 +358,10 @@ export class TrailRenderer {
 
             const prevIdx = i > 0 ? Math.max(0, i - stride) : 0;
             const nextIdx = i < totalN - 1 ? Math.min(totalN - 1, i + stride) : totalN - 1;
-            const prevX = prevIdx < rawLen ? pts[prevIdx].x : c.x;
-            const prevZ = prevIdx < rawLen ? pts[prevIdx].z : c.z;
-            const nextX = nextIdx < rawLen ? pts[nextIdx].x : c.x;
-            const nextZ = nextIdx < rawLen ? pts[nextIdx].z : c.z;
+            const prevX = prevIdx < rawLen ? pts[prevIdx].x : headX;
+            const prevZ = prevIdx < rawLen ? pts[prevIdx].z : headZ;
+            const nextX = nextIdx < rawLen ? pts[nextIdx].x : headX;
+            const nextZ = nextIdx < rawLen ? pts[nextIdx].z : headZ;
             let dx = nextX - prevX;
             let dz = nextZ - prevZ;
             const lenSq = dx * dx + dz * dz;
@@ -355,15 +376,15 @@ export class TrailRenderer {
 
             const px = -dz * halfWidth;
             const pz = dx * halfWidth;
-            const cx = i < rawLen ? pts[i].x : c.x;
-            const cz = i < rawLen ? pts[i].z : c.z;
+            const cx = i < rawLen ? pts[i].x : headX;
+            const cz = i < rawLen ? pts[i].z : headZ;
 
             if (cx < minX) minX = cx;
             if (cx > maxX) maxX = cx;
             if (cz < minZ) minZ = cz;
             if (cz > maxZ) maxZ = cz;
 
-            let pOff = vCount * 3;
+            const pOff = vCount * 3;
             positions[pOff] = cx + px;
             positions[pOff + 1] = y;
             positions[pOff + 2] = cz + pz;
@@ -371,7 +392,7 @@ export class TrailRenderer {
             positions[pOff + 4] = y;
             positions[pOff + 5] = cz - pz;
 
-            let cOff = vCount * 4;
+            const cOff = vCount * 4;
             colors[cOff] = r;
             colors[cOff + 1] = g;
             colors[cOff + 2] = b;
@@ -389,18 +410,43 @@ export class TrailRenderer {
             if (i >= totalN) i = totalN - 1;
         }
 
-        // Single-sided +Y upward CCW winding: (a, c, b) and (b, c, d)
         for (let seg = 0; seg < emittedPts - 1; seg++) {
             const vA = baseVert + seg * 2;
             const vB = vA + 1;
             const vC = vA + 2;
             const vD = vA + 3;
-            indices[iCount++] = vA;
-            indices[iCount++] = vC;
-            indices[iCount++] = vB;
-            indices[iCount++] = vB;
-            indices[iCount++] = vC;
-            indices[iCount++] = vD;
+
+            const ax = positions[vA * 3];
+            const az = positions[vA * 3 + 2];
+            const bx = positions[vB * 3];
+            const bz = positions[vB * 3 + 2];
+            const cx = positions[vC * 3];
+            const cz = positions[vC * 3 + 2];
+            const dx = positions[vD * 3];
+            const dz = positions[vD * 3 + 2];
+
+            // Guarantee +Y upward winding even on sharp hairpin bends / wall deflections so backface culling never pokes holes
+            const ny1 = (cz - az) * (bx - ax) - (cx - ax) * (bz - az);
+            if (ny1 >= 0) {
+                indices[iCount++] = vA;
+                indices[iCount++] = vC;
+                indices[iCount++] = vB;
+            } else {
+                indices[iCount++] = vA;
+                indices[iCount++] = vB;
+                indices[iCount++] = vC;
+            }
+
+            const ny2 = (cz - bz) * (dx - bx) - (cx - bx) * (dz - bz);
+            if (ny2 >= 0) {
+                indices[iCount++] = vB;
+                indices[iCount++] = vC;
+                indices[iCount++] = vD;
+            } else {
+                indices[iCount++] = vB;
+                indices[iCount++] = vD;
+                indices[iCount++] = vC;
+            }
         }
 
         out.vCount = vCount;

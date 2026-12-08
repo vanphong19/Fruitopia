@@ -6,6 +6,8 @@ export type BotAIState = 'EXPAND' | 'RETURN' | 'HUNT';
 
 export interface BotContestantView {
     readonly id: number;
+    readonly teamId: number;
+    readonly territoryOwnerId: number;
     readonly alive: boolean;
     readonly outside: boolean;
     readonly x: number;
@@ -15,6 +17,12 @@ export interface BotContestantView {
     readonly homeZ: number;
     readonly trailCells: readonly number[];
     readonly trailPoints: readonly { x: number; z: number }[];
+}
+
+export interface BotOrbView {
+    readonly active: boolean;
+    readonly x: number;
+    readonly z: number;
 }
 
 export interface BotMemory {
@@ -44,7 +52,10 @@ export function createBotMemory(rng: RandomSource): BotMemory {
 }
 
 /**
- * Computes smooth targetAngle for an AI fruit bot using the exact same angular turning rules as the player.
+ * Computes smooth targetAngle for an AI fruit bot across all modes & island shapes:
+ * - Coastline-aware turning via `wallDistGrid` (works on Starfruit, Crescent, Twin Lagoon, Circle)
+ * - Team-aware (never hunts teammates in Teams mode)
+ * - Opportunistic power-up orb collection & cached return-home pathing
  */
 export class BotBrain {
     public static computeTargetAngle(
@@ -54,28 +65,33 @@ export class BotBrain {
         grid: TerritoryGrid,
         config: IGameConfig,
         dt: number,
-        rng: RandomSource
+        rng: RandomSource,
+        orbs?: readonly BotOrbView[]
     ): number {
         mem.decisionTimer -= dt;
         if (mem.returnSearchTimer > 0) {
             mem.returnSearchTimer -= dt;
         }
 
-        // 1. High-priority circular arena boundary avoidance
-        const distCenter = Math.hypot(bot.x, bot.z);
-        const safeMargin = config.ARENA_RADIUS_WORLD - config.CELL_WORLD_SIZE * 10;
-        if (distCenter > safeMargin) {
-            const inward = Math.atan2(-bot.z, -bot.x);
-            return normalizeAngle(inward + mem.turnDir * 0.25);
+        const coord = grid.worldToGrid(bot.x, bot.z);
+
+        // 1. High-priority coastline / wall avoidance (works on ALL island shapes!)
+        const wallDist = grid.getWallDistanceCells(coord.gx, coord.gz);
+        if (wallDist <= 5) {
+            const inward = grid.getInwardDirection(coord.gx, coord.gz);
+            const inwardAngle = Math.atan2(inward.nz, inward.nx);
+            // Bias slightly tangential so bots occasionally surf along the wall boost strip cleanly
+            return normalizeAngle(inwardAngle + mem.turnDir * 0.55);
         }
 
-        // 2. Danger check: is an opponent close while bot has an exposed trail?
+        // 2. Danger check: is a hostile opponent close while bot has an exposed trail?
         let threatNearby = false;
         if (bot.outside && bot.trailCells.length > 5) {
             const dangerRadiusSq = (config.CELL_WORLD_SIZE * 16) ** 2;
             for (let i = 0; i < allContestants.length; i++) {
                 const other = allContestants[i];
                 if (!other.alive || other.id === bot.id) continue;
+                if (bot.teamId > 0 && other.teamId === bot.teamId) continue;
                 const dx = other.x - bot.x;
                 const dz = other.z - bot.z;
                 if (dx * dx + dz * dz < dangerRadiusSq) {
@@ -99,7 +115,7 @@ export class BotBrain {
             }
         }
 
-        // 4. Opportunistic HUNT when an opponent has a nearby exposed trail & bot's own trail is short
+        // 4. Opportunistic HUNT on hostile exposed trail
         let huntTarget: { x: number; z: number } | null = null;
         if (bot.trailCells.length < 14) {
             let bestDistSq = (config.CELL_WORLD_SIZE * 16) ** 2;
@@ -108,6 +124,7 @@ export class BotBrain {
                 if (!other.alive || other.id === bot.id || !other.outside || other.trailPoints.length < 3) {
                     continue;
                 }
+                if (bot.teamId > 0 && other.teamId === bot.teamId) continue;
                 const mid = other.trailPoints[(other.trailPoints.length * 0.5) | 0];
                 const dx = mid.x - bot.x;
                 const dz = mid.z - bot.z;
@@ -119,16 +136,34 @@ export class BotBrain {
             }
         }
 
+        // 4b. Opportunistic nearby Power-Up Orb grab when safe
+        let orbTarget: BotOrbView | null = null;
+        if (!huntTarget && mem.state !== 'RETURN' && orbs && orbs.length > 0 && bot.trailCells.length < 12) {
+            let bestOrbSq = (config.CELL_WORLD_SIZE * 15) ** 2;
+            for (let i = 0; i < orbs.length; i++) {
+                const o = orbs[i];
+                if (!o.active) continue;
+                const dx = o.x - bot.x;
+                const dz = o.z - bot.z;
+                const d2 = dx * dx + dz * dz;
+                if (d2 < bestOrbSq) {
+                    bestOrbSq = d2;
+                    orbTarget = o;
+                }
+            }
+        }
+
         let targetAngle = bot.angle;
 
         if (huntTarget) {
             mem.state = 'HUNT';
             mem.hasReturnTarget = false;
             targetAngle = Math.atan2(huntTarget.z - bot.z, huntTarget.x - bot.x);
+        } else if (orbTarget) {
+            targetAngle = Math.atan2(orbTarget.z - bot.z, orbTarget.x - bot.x);
         } else if (mem.state === 'RETURN') {
             if (!mem.hasReturnTarget || mem.returnSearchTimer <= 0) {
-                const coord = grid.worldToGrid(bot.x, bot.z);
-                const nearest = grid.findNearestOwnedCell(bot.id, coord.gx, coord.gz, 36);
+                const nearest = grid.findNearestOwnedCell(bot.territoryOwnerId, coord.gx, coord.gz, 40);
                 if (nearest) {
                     const w = grid.gridToWorld(nearest.gx, nearest.gz);
                     mem.returnTargetX = w.wx;
@@ -142,16 +177,17 @@ export class BotBrain {
             }
             targetAngle = Math.atan2(mem.returnTargetZ - bot.z, mem.returnTargetX - bot.x);
         } else {
-            // EXPAND: smooth looping arc outside base, gentle directional wandering inside base
             if (bot.outside) {
-                targetAngle = normalizeAngle(bot.angle + mem.turnDir * mem.arcRate * 1.35 * Math.max(dt, 0.016) * 3.2);
+                targetAngle = normalizeAngle(
+                    bot.angle + mem.turnDir * mem.arcRate * 1.35 * Math.max(dt, 0.016) * 3.2
+                );
             } else if (mem.decisionTimer <= 0) {
                 targetAngle = normalizeAngle(bot.angle + (rng.next() - 0.5) * 1.3);
                 mem.decisionTimer = 0.6 + rng.next() * 0.8;
             }
         }
 
-        // 5. Lookahead self-trail avoidance (always active when lethal; during EXPAND only when non-lethal so RETURN takes shortest path home)
+        // 5. Lookahead self-trail avoidance (always active when lethal; during EXPAND only when non-lethal)
         if (config.LETHAL_SELF_TRAIL || mem.state !== 'RETURN') {
             const lookDist = config.CELL_WORLD_SIZE * 3.5;
             const lx = bot.x + Math.cos(targetAngle) * lookDist;

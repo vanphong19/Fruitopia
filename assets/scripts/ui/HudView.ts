@@ -1,4 +1,5 @@
 import {
+    Button,
     Color,
     Graphics,
     Label,
@@ -10,7 +11,13 @@ import {
     Vec3,
 } from 'cc';
 import { IGameConfig } from '../config/GameConfig';
-import { ContestantState, GameSimulation, LeaderboardEntry } from '../core/GameSimulation';
+import {
+    ActiveSkillOrb,
+    ContestantState,
+    GameSimulation,
+    LeaderboardEntry,
+    MATCH_MILESTONES,
+} from '../core/GameSimulation';
 import { JoystickVisualState } from '../input/InputController';
 import { CameraFollowController } from '../rendering/CameraFollowController';
 import { UIBuilder } from './UIBuilder';
@@ -18,12 +25,13 @@ import { UIBuilder } from './UIBuilder';
 interface LeaderboardRow {
     root: Node;
     bg: Graphics;
-    dot: Graphics;
+    rankLabel: Label;
     nameLabel: Label;
     pctLabel: Label;
     lastActive: boolean;
-    lastIsPlayer: boolean | null;
     lastHexCss: string;
+    lastIsPlayer: boolean | null;
+    lastRankText: string;
     lastNameText: string;
     lastPctText: string;
 }
@@ -34,36 +42,63 @@ interface NameTagEntry {
     lastIsPlayer: boolean | null;
 }
 
-const LB_PLAYER_COLOR = new Color(255, 238, 125, 255);
-const LB_BOT_COLOR = new Color(235, 244, 255, 255);
-const LB_PLAYER_BG_COLOR = new Color(255, 255, 255, 45);
+interface MilestoneNodeRef {
+    bg: Graphics;
+    lbl: Label;
+    reached: boolean;
+}
+
 const TAG_PLAYER_COLOR = new Color(255, 244, 130, 255);
 const TAG_BOT_COLOR = new Color(255, 255, 255, 255);
+const WHITE_COLOR = new Color(255, 255, 255, 255);
+const GOLD_COLOR = new Color(255, 232, 92, 255);
 const TAG_CULL_HALF_X = 28;
 const TAG_CULL_NORTH_Z = -26;
 const TAG_CULL_SOUTH_Z = 16;
 
+const BAR_TRACK_W = 286;
+const BAR_TRACK_H = 18;
+
 /**
- * In-game HUD designed with safe-area anchors that stay clean and overlap-free
- * across both Desktop (1280x720) and Mobile Portrait (390x844):
- * - Top-left: Territory %, animated juice progress bar, Kills, Mute toggle
- * - Top-right: Top 5 Leaderboard (dirty-checked against simulation stateVersion)
- * - Bottom-right: Circular live minimap + player dot
- * - Dynamic: Pre-drawn movable virtual joystick (zero per-frame Graphics tessellation),
- *   onboarding steer hint, capture/kill toast, and dirty-checked 3D fruit nameplates
+ * Paper.io 2-inspired In-Game HUD (zero per-frame Graphics tessellation!):
+ * - Top-Center: Wide Territory Milestone Progress Bar with live %, BEST marker & 15%/35%/60%/Crown rewards
+ * - Top-Left: Compact Kill counter pill + dynamic Wall-Boost / Active-Orb status badge
+ * - Top-Right: Top-3 color-coded rank pills + auto-pinned 4th Player Rank pill when outside Top 3
+ * - Bottom-Left: Shaped Island Minimap matching the exact arena silhouette + live player dot
+ * - Bottom-Right: Circular Power-Up Orb Skill Trigger button
  */
 export class HudView {
     public readonly root: Node;
 
     private readonly _canvasTransform: UITransform;
-    private readonly _config: IGameConfig;
-    private readonly _percentLabel: Label;
+    private _config: IGameConfig;
+
+    // Top milestone bar
+    private readonly _topBarFill: Graphics;
+    private readonly _topPercentLabel: Label;
+    private readonly _bestMarkerNode: Node;
+    private readonly _milestoneNodes: MilestoneNodeRef[] = [];
+
+    // Top-left kills & active boost/orb pill
     private readonly _killsLabel: Label;
-    private readonly _progressFill: Graphics;
-    private readonly _muteLabel: Label;
+    private readonly _statusPillNode: Node;
+    private readonly _statusPillBg: Graphics;
+    private readonly _statusPillLabel: Label;
+
+    // Top-right leaderboard (Top 3 + pinned player rank row)
     private readonly _lbRows: LeaderboardRow[] = [];
+
+    // Bottom-left shaped minimap
     private readonly _minimapDot: Node;
-    private readonly _minimapSize: number = 104;
+    private readonly _minimapSize: number = 96;
+
+    // Bottom-right Orb skill trigger button
+    private readonly _orbBtnNode: Node;
+    private readonly _orbBtnBg: Graphics;
+    private readonly _orbBtnLabel: Label;
+    private readonly _orbSubLabel: Label;
+
+    // Dynamic overlays
     private readonly _joystickRoot: Node;
     private readonly _joystickBase: Node;
     private readonly _joystickKnob: Node;
@@ -81,6 +116,10 @@ export class HudView {
     private _lastStateVersion: number = -1;
     private _lastPercentText: string = '';
     private _lastKills: number = -1;
+    private _lastStatusKey: string = '';
+    private _lastOrbKey: string = '';
+    private _lastMilestoneMask: number = -1;
+    private _bestPercentRef: number = 0;
     private _lastJoyOriginX: number = Number.NaN;
     private _lastJoyOriginY: number = Number.NaN;
     private _lastJoyKnobX: number = Number.NaN;
@@ -88,13 +127,16 @@ export class HudView {
 
     private readonly _tmpScreenPos = new Vec3();
     private readonly _tmpWorldPos = new Vec3();
-    private readonly _tmpDotColor = new Color();
+    private readonly _tmpColor = new Color();
 
     constructor(
         canvasNode: Node,
         config: IGameConfig,
         minimapTexture: Texture2D,
-        onToggleMute: () => boolean
+        callbacks: {
+            onActivateOrb: () => void;
+            onOpenSettings?: () => void;
+        }
     ) {
         this._canvasTransform = canvasNode.getComponent(UITransform)!;
         this._config = config;
@@ -102,18 +144,18 @@ export class HudView {
         this.root = UIBuilder.createUINode('HudRoot', canvasNode);
         UIBuilder.stretchFull(this.root);
 
-        // Layer 0 inside HUD: Floating world-projected character name tags (kept behind cards)
+        // Layer 0: Floating world-projected character name tags
         this._nameTagRoot = UIBuilder.createUINode('NameTagsLayer', this.root);
         UIBuilder.stretchFull(this._nameTagRoot);
 
-        // Layer 1: Pre-drawn movable floating virtual joystick (ZERO Graphics.clear() per frame!)
+        // Layer 1: Pre-drawn movable Virtual Joystick (ZERO per-frame Graphics.clear!)
         this._joystickRoot = UIBuilder.createUINode('VirtualJoystick', this.root);
         UIBuilder.stretchFull(this._joystickRoot);
 
         this._joystickBase = UIBuilder.createUINode('JoystickBase', this._joystickRoot, 116, 116);
         const baseG = this._joystickBase.addComponent(Graphics);
-        baseG.fillColor = new Color(18, 30, 50, 55);
-        baseG.strokeColor = new Color(255, 255, 255, 150);
+        baseG.fillColor = new Color(18, 34, 62, 55);
+        baseG.strokeColor = new Color(255, 255, 255, 165);
         baseG.lineWidth = 3;
         baseG.circle(0, 0, 54);
         baseG.fill();
@@ -121,166 +163,193 @@ export class HudView {
 
         this._joystickKnob = UIBuilder.createUINode('JoystickKnob', this._joystickRoot, 44, 44);
         const knobG = this._joystickKnob.addComponent(Graphics);
-        knobG.fillColor = new Color(255, 255, 255, 215);
+        knobG.fillColor = new Color(255, 255, 255, 220);
         knobG.circle(0, 0, 20);
         knobG.fill();
-
         this._joystickRoot.active = false;
 
-        // Top-Left Stats Panel
-        const statsW = 192;
-        const statsH = 92;
-        const statsCard = UIBuilder.createUINode('StatsCard', this.root, statsW, statsH);
-        UIBuilder.drawRoundedPanel(statsCard, {
-            width: statsW,
-            height: statsH,
-            radius: 18,
-            fillColor: new Color(20, 32, 52, 198),
-            strokeColor: new Color(255, 255, 255, 70),
+        // ============================================================
+        // TOP-CENTER: Paper.io 2 Milestone Progress Bar + BEST Marker
+        // ============================================================
+        const topBarHolder = UIBuilder.createUINode('TopProgressHolder', this.root, BAR_TRACK_W + 24, 52);
+        UIBuilder.alignWidget(topBarHolder, { top: 14, horizontalCenter: 0 });
+
+        const trackNode = UIBuilder.createUINode('TopBarTrack', topBarHolder, BAR_TRACK_W, BAR_TRACK_H);
+        trackNode.setPosition(0, 2, 0);
+        UIBuilder.drawRoundedPanel(trackNode, {
+            width: BAR_TRACK_W,
+            height: BAR_TRACK_H,
+            radius: 9,
+            fillColor: new Color(36, 52, 118, 225),
+            strokeColor: new Color(255, 255, 255, 210),
             strokeWidth: 2,
         });
-        UIBuilder.alignWidget(statsCard, { top: 16, left: 16 });
 
-        const headerLbl = UIBuilder.createLabel(
-            'TitleLabel',
-            statsCard,
-            'TERRITORY',
-            12,
-            new Color(188, 212, 236, 255),
-            { bold: true, horizontalAlign: Label.HorizontalAlign.LEFT, width: 90 }
-        );
-        headerLbl.node.setPosition(-38, 26, 0);
+        const fillNode = UIBuilder.createUINode('TopBarFill', topBarHolder, BAR_TRACK_W, BAR_TRACK_H);
+        fillNode.setPosition(-BAR_TRACK_W * 0.5, 2, 0);
+        this._topBarFill = fillNode.addComponent(Graphics);
 
-        this._percentLabel = UIBuilder.createLabel(
-            'PercentLabel',
-            statsCard,
-            '0.0%',
-            22,
-            new Color(255, 236, 110, 255),
-            { bold: true, horizontalAlign: Label.HorizontalAlign.RIGHT, width: 92 }
-        );
-        this._percentLabel.node.setPosition(36, 26, 0);
+        this._topPercentLabel = UIBuilder.createLabel('TopPctLbl', topBarHolder, '0.0%', 12, WHITE_COLOR, {
+            bold: true,
+            outlineColor: new Color(16, 26, 58, 230),
+            outlineWidth: 2,
+            horizontalAlign: Label.HorizontalAlign.LEFT,
+            width: 66,
+        });
+        this._topPercentLabel.node.setPosition(-BAR_TRACK_W * 0.5 + 40, 2, 0);
 
-        // Progress bar track & fill
-        const barBg = UIBuilder.createUINode('ProgressTrack', statsCard, 162, 11);
-        barBg.setPosition(0, 4, 0);
-        UIBuilder.drawRoundedPanel(barBg, {
-            width: 162,
-            height: 11,
-            radius: 5,
-            fillColor: new Color(52, 68, 94, 230),
+        // BEST yellow triangle indicator underneath track
+        this._bestMarkerNode = UIBuilder.createUINode('BestMarker', topBarHolder, 44, 18);
+        this._bestMarkerNode.setPosition(-BAR_TRACK_W * 0.5, -14, 0);
+        const bmG = this._bestMarkerNode.addComponent(Graphics);
+        bmG.fillColor = new Color(255, 224, 52, 255);
+        bmG.circle(0, 6, 3.5);
+        bmG.fill();
+        UIBuilder.createLabel('BestLbl', this._bestMarkerNode, 'BEST', 9, GOLD_COLOR, {
+            bold: true,
+            outlineColor: new Color(18, 28, 56, 230),
+            outlineWidth: 2,
+            width: 40,
+        }).node.setPosition(0, -3, 0);
+        this._bestMarkerNode.active = false;
+
+        // 3 Milestone reward pins along the top bar (15%, 35%, 60%)
+        const msIcons = ['+', 'G', 'B'];
+        for (let i = 0; i < MATCH_MILESTONES.length; i++) {
+            const m = MATCH_MILESTONES[i];
+            const mx = -BAR_TRACK_W * 0.5 + (m.threshold / 100) * BAR_TRACK_W;
+            const pinNode = UIBuilder.createUINode(`Milestone_${i}`, topBarHolder, 22, 22);
+            pinNode.setPosition(mx, 16, 0);
+            const bg = pinNode.addComponent(Graphics);
+            const lbl = UIBuilder.createLabel('Icon', pinNode, msIcons[i], 10, WHITE_COLOR, {
+                bold: true,
+                width: 20,
+            });
+            this._milestoneNodes.push({ bg, lbl, reached: false });
+        }
+
+        // Right-end Crown Star Goal marker (100%)
+        const goalNode = UIBuilder.createUINode('GoalCrownPin', topBarHolder, 24, 24);
+        goalNode.setPosition(BAR_TRACK_W * 0.5 + 4, 2, 0);
+        const goalG = goalNode.addComponent(Graphics);
+        goalG.fillColor = new Color(255, 206, 42, 255);
+        goalG.strokeColor = WHITE_COLOR;
+        goalG.lineWidth = 2;
+        goalG.circle(0, 0, 11);
+        goalG.fill();
+        goalG.stroke();
+        UIBuilder.createLabel('GoalStar', goalNode, 'W', 11, new Color(128, 56, 0, 255), {
+            bold: true,
+            width: 20,
         });
 
-        const fillNode = UIBuilder.createUINode('ProgressFill', statsCard, 162, 11);
-        fillNode.setPosition(-81, 4, 0);
-        this._progressFill = fillNode.addComponent(Graphics);
-
-        this._killsLabel = UIBuilder.createLabel(
-            'KillsLabel',
-            statsCard,
-            'SLICED: 0',
-            14,
-            new Color(255, 162, 178, 255),
-            { bold: true, horizontalAlign: Label.HorizontalAlign.LEFT, width: 110 }
-        );
-        this._killsLabel.node.setPosition(-26, -24, 0);
-
-        // Compact Mute Toggle button inside stats card
-        const muteBtn = UIBuilder.createPillButton(statsCard, {
-            name: 'MuteButton',
-            label: 'SFX ON',
-            width: 60,
-            height: 24,
-            radius: 10,
-            fillColor: new Color(56, 84, 122, 230),
-            bottomLipColor: new Color(28, 46, 72, 230),
-            fontSize: 10,
-            onClick: () => {
-                const on = onToggleMute();
-                this._muteLabel.string = on ? 'SFX ON' : 'MUTED';
-            },
-        });
-        muteBtn.node.setPosition(52, -22, 0);
-        this._muteLabel = muteBtn.label;
-
-        // Top-Right Top 5 Leaderboard Card
-        const lbW = 190;
-        const lbH = 156;
-        const lbCard = UIBuilder.createUINode('LeaderboardCard', this.root, lbW, lbH);
-        UIBuilder.drawRoundedPanel(lbCard, {
-            width: lbW,
-            height: lbH,
-            radius: 18,
-            fillColor: new Color(20, 32, 52, 198),
-            strokeColor: new Color(255, 255, 255, 70),
+        // ============================================================
+        // TOP-LEFT: Compact Kill Counter Pill + Wall-Boost / Orb Badge
+        // ============================================================
+        const killPill = UIBuilder.createUINode('KillPill', this.root, 88, 30);
+        UIBuilder.drawRoundedPanel(killPill, {
+            width: 88,
+            height: 30,
+            radius: 15,
+            fillColor: new Color(255, 255, 255, 232),
+            strokeColor: new Color(36, 72, 148, 220),
             strokeWidth: 2,
         });
-        UIBuilder.alignWidget(lbCard, { top: 16, right: 16 });
+        UIBuilder.alignWidget(killPill, { top: 68, left: 14 });
 
-        const lbTitle = UIBuilder.createLabel(
-            'LbTitle',
-            lbCard,
-            'LEADERBOARD',
-            12,
-            new Color(255, 224, 118, 255),
-            { bold: true, horizontalAlign: Label.HorizontalAlign.LEFT, width: lbW - 24 }
-        );
-        lbTitle.node.setPosition(0, 60, 0);
+        const skullDot = UIBuilder.createUINode('SkullBadge', killPill, 20, 20);
+        skullDot.setPosition(-27, 0, 0);
+        const skG = skullDot.addComponent(Graphics);
+        skG.fillColor = new Color(242, 62, 102, 255);
+        skG.circle(0, 0, 9);
+        skG.fill();
+        UIBuilder.createLabel('X', skullDot, 'X', 11, WHITE_COLOR, { bold: true, width: 16 });
 
-        for (let i = 0; i < 5; i++) {
-            const rowNode = UIBuilder.createUINode(`LbRow_${i}`, lbCard, lbW - 18, 22);
-            rowNode.setPosition(0, 34 - i * 24, 0);
+        this._killsLabel = UIBuilder.createLabel('KillsVal', killPill, '0', 16, new Color(28, 46, 92, 255), {
+            bold: true,
+            horizontalAlign: Label.HorizontalAlign.CENTER,
+            width: 48,
+        });
+        this._killsLabel.node.setPosition(11, 0, 0);
+
+        // Dynamic Wall-Boost / Active Orb Pill
+        this._statusPillNode = UIBuilder.createUINode('StatusPill', this.root, 126, 26);
+        this._statusPillBg = this._statusPillNode.addComponent(Graphics);
+        UIBuilder.alignWidget(this._statusPillNode, { top: 104, left: 14 });
+        this._statusPillLabel = UIBuilder.createLabel('StatusTxt', this._statusPillNode, '', 11, WHITE_COLOR, {
+            bold: true,
+            outlineColor: new Color(16, 28, 56, 220),
+            outlineWidth: 2,
+            width: 118,
+        });
+        this._statusPillNode.active = false;
+
+        // ============================================================
+        // TOP-RIGHT: Paper.io 2 Top-3 + Auto-Pinned Player Rank Row
+        // ============================================================
+        const lbHolder = UIBuilder.createUINode('LeaderboardHolder', this.root, 148, 124);
+        UIBuilder.alignWidget(lbHolder, { top: 66, right: 10 });
+
+        for (let i = 0; i < 4; i++) {
+            const rowNode = UIBuilder.createUINode(`LbRow_${i}`, lbHolder, 144, 26);
+            const yPos = i < 3 ? 44 - i * 28 : -46;
+            rowNode.setPosition(0, yPos, 0);
             const bg = rowNode.addComponent(Graphics);
 
-            const dotNode = UIBuilder.createUINode('Dot', rowNode, 10, 10);
-            dotNode.setPosition(-76, 0, 0);
-            const dot = dotNode.addComponent(Graphics);
-
-            const nameLabel = UIBuilder.createLabel('Name', rowNode, '', 13, new Color(240, 246, 255, 255), {
+            const rankLabel = UIBuilder.createLabel('Rank', rowNode, `${i + 1}`, 12, GOLD_COLOR, {
                 bold: true,
+                outlineColor: new Color(16, 28, 56, 240),
+                outlineWidth: 2,
+                horizontalAlign: Label.HorizontalAlign.CENTER,
+                width: 24,
+            });
+            rankLabel.node.setPosition(-56, 0, 0);
+
+            const nameLabel = UIBuilder.createLabel('Name', rowNode, '', 11, WHITE_COLOR, {
+                bold: true,
+                outlineColor: new Color(16, 28, 56, 210),
+                outlineWidth: 2,
                 horizontalAlign: Label.HorizontalAlign.LEFT,
-                width: 100,
+                width: 64,
                 overflow: Label.Overflow.CLAMP,
             });
-            nameLabel.node.setPosition(-18, 0, 0);
+            nameLabel.node.setPosition(-10, 0, 0);
 
-            const pctLabel = UIBuilder.createLabel('Pct', rowNode, '', 13, new Color(255, 255, 255, 255), {
+            const pctLabel = UIBuilder.createLabel('Pct', rowNode, '', 12, WHITE_COLOR, {
                 bold: true,
+                outlineColor: new Color(16, 28, 56, 220),
+                outlineWidth: 2,
                 horizontalAlign: Label.HorizontalAlign.RIGHT,
-                width: 52,
+                width: 48,
             });
-            pctLabel.node.setPosition(56, 0, 0);
+            pctLabel.node.setPosition(44, 0, 0);
 
+            rowNode.active = false;
             this._lbRows.push({
                 root: rowNode,
                 bg,
-                dot,
+                rankLabel,
                 nameLabel,
                 pctLabel,
-                lastActive: true,
-                lastIsPlayer: null,
+                lastActive: false,
                 lastHexCss: '',
+                lastIsPlayer: null,
+                lastRankText: '',
                 lastNameText: '',
                 lastPctText: '',
             });
         }
 
-        // Bottom-Right Circular Minimap
+        // ============================================================
+        // BOTTOM-LEFT: Shaped Arena Minimap (matching Paper.io 2!)
+        // ============================================================
         const mapFrame = UIBuilder.createUINode(
             'MinimapFrame',
             this.root,
-            this._minimapSize + 12,
-            this._minimapSize + 12
+            this._minimapSize + 10,
+            this._minimapSize + 10
         );
-        const frameG = mapFrame.addComponent(Graphics);
-        frameG.fillColor = new Color(20, 34, 54, 210);
-        frameG.circle(0, 0, this._minimapSize * 0.5 + 6);
-        frameG.fill();
-        frameG.strokeColor = new Color(255, 255, 255, 190);
-        frameG.lineWidth = 3;
-        frameG.circle(0, 0, this._minimapSize * 0.5 + 5);
-        frameG.stroke();
-        UIBuilder.alignWidget(mapFrame, { bottom: 18, right: 18 });
+        UIBuilder.alignWidget(mapFrame, { bottom: 20, left: 16 });
 
         const mapSpriteNode = UIBuilder.createUINode(
             'MinimapSprite',
@@ -290,58 +359,102 @@ export class HudView {
         );
         const sprite = mapSpriteNode.addComponent(Sprite);
         const sf = new SpriteFrame();
+        sf.packable = false;
         sf.texture = minimapTexture;
         sprite.spriteFrame = sf;
         sprite.sizeMode = Sprite.SizeMode.CUSTOM;
 
         this._minimapDot = UIBuilder.createUINode('PlayerDot', mapFrame, 10, 10);
         const dotG = this._minimapDot.addComponent(Graphics);
-        dotG.fillColor = new Color(255, 255, 255, 255);
-        dotG.strokeColor = new Color(18, 28, 42, 255);
+        dotG.fillColor = WHITE_COLOR;
+        dotG.strokeColor = new Color(18, 32, 64, 255);
         dotG.lineWidth = 2;
         dotG.circle(0, 0, 4.5);
         dotG.fill();
         dotG.stroke();
 
-        // Center-Top Transient Toast (+% / SLICED!)
-        this._toastNode = UIBuilder.createUINode('EventToast', this.root, 240, 38);
-        this._toastNode.addComponent(Graphics);
-        UIBuilder.alignWidget(this._toastNode, { top: 18, horizontalCenter: 0 });
-        this._toastLabel = UIBuilder.createLabel('ToastLabel', this._toastNode, '', 16, new Color(255, 255, 255, 255), {
+        // ============================================================
+        // BOTTOM-RIGHT: Paper.io 2 Active Power-Up Orb Skill Button
+        // ============================================================
+        this._orbBtnNode = UIBuilder.createUINode('OrbSkillButton', this.root, 68, 68);
+        this._orbBtnBg = this._orbBtnNode.addComponent(Graphics);
+        UIBuilder.alignWidget(this._orbBtnNode, { bottom: 24, right: 18 });
+
+        this._orbBtnLabel = UIBuilder.createLabel('OrbIcon', this._orbBtnNode, 'ORB', 14, WHITE_COLOR, {
             bold: true,
-            outlineColor: new Color(16, 24, 38, 210),
+            outlineColor: new Color(16, 28, 56, 220),
             outlineWidth: 2,
-            width: 224,
+            width: 60,
+        });
+        this._orbBtnLabel.node.setPosition(0, 5, 0);
+
+        this._orbSubLabel = UIBuilder.createLabel('OrbHint', this._orbBtnNode, 'EMPTY', 9, new Color(220, 236, 255, 220), {
+            bold: true,
+            width: 58,
+        });
+        this._orbSubLabel.node.setPosition(0, -13, 0);
+
+        const orbBtn = this._orbBtnNode.addComponent(Button);
+        orbBtn.transition = Button.Transition.SCALE;
+        orbBtn.zoomScale = 0.92;
+        orbBtn.duration = 0.08;
+        this._orbBtnNode.on(Button.EventType.CLICK, callbacks.onActivateOrb);
+        this._redrawOrbButton(null);
+
+        // Center-Top Transient Toast
+        this._toastNode = UIBuilder.createUINode('EventToast', this.root, 246, 36);
+        this._toastNode.addComponent(Graphics);
+        UIBuilder.alignWidget(this._toastNode, { top: 68, horizontalCenter: 0 });
+        this._toastLabel = UIBuilder.createLabel('ToastLabel', this._toastNode, '', 14, WHITE_COLOR, {
+            bold: true,
+            outlineColor: new Color(16, 24, 38, 220),
+            outlineWidth: 2,
+            width: 230,
         });
         this._toastNode.active = false;
 
         // Bottom-Center Dismissible Onboarding Hint
-        this._hintNode = UIBuilder.createUINode('ControlHint', this.root, 270, 34);
+        this._hintNode = UIBuilder.createUINode('ControlHint', this.root, 278, 32);
         UIBuilder.drawRoundedPanel(this._hintNode, {
-            width: 270,
-            height: 34,
-            radius: 17,
-            fillColor: new Color(20, 32, 52, 185),
-            strokeColor: new Color(255, 255, 255, 85),
+            width: 278,
+            height: 32,
+            radius: 16,
+            fillColor: new Color(20, 36, 68, 195),
+            strokeColor: new Color(255, 255, 255, 110),
             strokeWidth: 1.5,
         });
         UIBuilder.createLabel(
             'HintText',
             this._hintNode,
-            'WASD / Arrows or Drag to Steer',
-            13,
+            'Drag or WASD • Hug Wall for Turbo Boost!',
+            11,
             new Color(240, 248, 255, 255),
-            { bold: true, width: 254 }
+            { bold: true, width: 264 }
         );
-        UIBuilder.alignWidget(this._hintNode, { bottom: 24, horizontalCenter: 0 });
+        UIBuilder.alignWidget(this._hintNode, { bottom: 22, horizontalCenter: 0 });
 
         this.root.active = false;
+    }
+
+    public applyConfig(config: IGameConfig): void {
+        this._config = config;
+    }
+
+    public setBestPercent(bestPct: number): void {
+        this._bestPercentRef = Math.max(0, Math.min(100, bestPct));
+        if (this._bestPercentRef > 0.5) {
+            this._bestMarkerNode.active = true;
+            const bx = -BAR_TRACK_W * 0.5 + (this._bestPercentRef / 100) * BAR_TRACK_W;
+            this._bestMarkerNode.setPosition(bx, -14, 0);
+        } else {
+            this._bestMarkerNode.active = false;
+        }
     }
 
     public setVisible(visible: boolean): void {
         this.root.active = visible;
         if (visible) {
-            this._hintTimer = 4.2;
+            this._hintTimer = 4.6;
             this._hintNode.active = true;
             this._toastTimer = 0;
             this._toastNode.active = false;
@@ -350,7 +463,12 @@ export class HudView {
             this._lastStateVersion = -1;
             this._lastPercentText = '';
             this._lastKills = -1;
+            this._lastStatusKey = '';
+            this._lastOrbKey = '';
+            this._lastMilestoneMask = -1;
             this._joystickRoot.active = false;
+            this._redrawOrbButton(null);
+            this._updateMilestones(0);
         }
     }
 
@@ -359,11 +477,11 @@ export class HudView {
         this._toastNode.active = true;
         this._toastLabel.string = text;
         UIBuilder.drawRoundedPanel(this._toastNode, {
-            width: 244,
-            height: 38,
-            radius: 19,
+            width: 248,
+            height: 36,
+            radius: 18,
             fillColor: accentColor,
-            strokeColor: new Color(255, 255, 255, 230),
+            strokeColor: new Color(255, 255, 255, 235),
             strokeWidth: 2.5,
         });
     }
@@ -373,14 +491,14 @@ export class HudView {
         cameraCtrl: CameraFollowController,
         joystick: JoystickVisualState,
         hasMoved: boolean,
-        dt: number
+        dt: number,
+        renderAlpha: number = 1.0
     ): void {
         if (!this.root.active) return;
 
         const player = sim.player;
         const stateChanged = sim.stateVersion !== this._lastStateVersion;
 
-        // 1. Update personal territory %, kills, and leaderboard ONLY when simulation state changed
         if (stateChanged) {
             this._lastStateVersion = sim.stateVersion;
             if (player) {
@@ -388,32 +506,42 @@ export class HudView {
                 const pctText = `${pct.toFixed(1)}%`;
                 if (pctText !== this._lastPercentText) {
                     this._lastPercentText = pctText;
-                    this._percentLabel.string = pctText;
+                    this._topPercentLabel.string = pctText;
                 }
                 if (player.kills !== this._lastKills) {
                     this._lastKills = player.kills;
-                    this._killsLabel.string = `SLICED: ${player.kills}`;
+                    this._killsLabel.string = `${player.kills}`;
                 }
 
-                const targetBarW = Math.max(8, Math.min(162, (pct / 100) * 162));
-                if (Math.abs(targetBarW - this._lastBarWidth) > 0.5 || this._lastBarThemeId !== player.theme.id) {
+                const targetBarW = Math.max(12, Math.min(BAR_TRACK_W, (pct / 100) * BAR_TRACK_W));
+                const themeId = player.territoryTheme.id;
+                if (Math.abs(targetBarW - this._lastBarWidth) > 0.5 || this._lastBarThemeId !== themeId) {
                     this._lastBarWidth = targetBarW;
-                    this._lastBarThemeId = player.theme.id;
-                    this._progressFill.clear();
-                    const tc = player.theme.territoryColor;
-                    this._tmpDotColor.set(tc.r, tc.g, tc.b, 255);
-                    this._progressFill.fillColor = this._tmpDotColor;
-                    this._progressFill.roundRect(0, -5.5, targetBarW, 11, 5);
-                    this._progressFill.fill();
+                    this._lastBarThemeId = themeId;
+                    this._topBarFill.clear();
+                    const tc = player.territoryTheme.territoryColor;
+                    this._tmpColor.set(tc.r, tc.g, tc.b, 255);
+                    this._topBarFill.fillColor = this._tmpColor;
+                    const fw = Math.max(8, targetBarW - 4);
+                    this._topBarFill.roundRect(2, -7, fw, 14, Math.min(7, fw * 0.5));
+                    this._topBarFill.fill();
                 }
+
+                this._redrawOrbButton(player.storedOrb);
             }
 
-            const entries = sim.getLeaderboard(5);
-            this._updateLeaderboard(entries);
+            if (sim.reachedMilestoneMask !== this._lastMilestoneMask) {
+                this._updateMilestones(sim.reachedMilestoneMask);
+            }
+
+            const top3 = sim.getLeaderboard(3);
+            const playerRank = sim.getPlayerRankEntry();
+            this._updateLeaderboard(top3, playerRank);
         }
 
-        // Update minimap player dot smoothly (UI +Y is Up while world +Z is South/Down)
+        // Update Wall Boost / Active Orb status pill & minimap dot
         if (player) {
+            this._updateStatusPill(player);
             if (player.alive) {
                 if (!this._minimapDot.active) this._minimapDot.active = true;
                 const invHalfWorld = 2 / this._config.WORLD_SIZE;
@@ -424,10 +552,8 @@ export class HudView {
             }
         }
 
-        // 2. Position pre-drawn Floating Virtual Joystick (zero Graphics rebuilds!)
         this._updateJoystick(joystick);
 
-        // 3. Update Toast & Onboarding Hint
         if (this._toastTimer > 0) {
             this._toastTimer -= dt;
             if (this._toastTimer <= 0) {
@@ -441,50 +567,160 @@ export class HudView {
             }
         }
 
-        // 4. Update 3D->2D floating character name tags (dirty-checked + offscreen culled)
-        this._updateNameTags(sim.contestants, sim.getLeaderId(), cameraCtrl);
+        this._updateNameTags(sim.contestants, sim.getLeaderId(), cameraCtrl, renderAlpha);
     }
 
-    private _updateLeaderboard(entries: readonly LeaderboardEntry[]): void {
-        for (let i = 0; i < this._lbRows.length; i++) {
+    private _updateMilestones(mask: number): void {
+        this._lastMilestoneMask = mask;
+        for (let i = 0; i < this._milestoneNodes.length; i++) {
+            const nodeRef = this._milestoneNodes[i];
+            const reached = (mask & (1 << i)) !== 0;
+            nodeRef.reached = reached;
+            const g = nodeRef.bg;
+            g.clear();
+            g.fillColor = reached
+                ? new Color(54, 212, 108, 255)
+                : i === 0
+                  ? new Color(255, 198, 36, 255)
+                  : i === 1
+                    ? new Color(224, 68, 236, 255)
+                    : new Color(255, 138, 38, 255);
+            g.strokeColor = WHITE_COLOR;
+            g.lineWidth = 1.8;
+            g.circle(0, 0, 9.5);
+            g.fill();
+            g.stroke();
+        }
+    }
+
+    private _updateStatusPill(p: ContestantState): void {
+        let key = '';
+        let text = '';
+        let r = 36;
+        let g = 188;
+        let b = 250;
+
+        if (p.shieldTimer > 0) {
+            key = `shield_${Math.ceil(p.shieldTimer)}`;
+            text = `SHIELD ${Math.ceil(p.shieldTimer)}s`;
+            r = 28; g = 196; b = 248;
+        } else if (p.speedOrbTimer > 0) {
+            key = `speed_${Math.ceil(p.speedOrbTimer)}`;
+            text = `TURBO ${Math.ceil(p.speedOrbTimer)}s`;
+            r = 255; g = 148; b = 18;
+        } else if (p.wallBoosting) {
+            key = 'wall';
+            text = 'WALL BOOST +32%';
+            r = 22; g = 192; b = 236;
+        } else if (p.freezeTimer > 0) {
+            key = `freeze_${Math.ceil(p.freezeTimer)}`;
+            text = `SLOWED ${Math.ceil(p.freezeTimer)}s`;
+            r = 136; g = 92; b = 246;
+        }
+
+        if (key === this._lastStatusKey) return;
+        this._lastStatusKey = key;
+
+        if (!key) {
+            this._statusPillNode.active = false;
+            return;
+        }
+        this._statusPillNode.active = true;
+        this._statusPillLabel.string = text;
+        this._statusPillBg.clear();
+        this._tmpColor.set(r, g, b, 235);
+        this._statusPillBg.fillColor = this._tmpColor;
+        this._statusPillBg.strokeColor = WHITE_COLOR;
+        this._statusPillBg.lineWidth = 2;
+        this._statusPillBg.roundRect(-63, -13, 126, 26, 13);
+        this._statusPillBg.fill();
+        this._statusPillBg.stroke();
+    }
+
+    private _redrawOrbButton(orb: ActiveSkillOrb | null): void {
+        const key = orb ?? 'none';
+        if (key === this._lastOrbKey) return;
+        this._lastOrbKey = key;
+
+        const g = this._orbBtnBg;
+        g.clear();
+        if (!orb) {
+            g.fillColor = new Color(36, 52, 92, 130);
+            g.strokeColor = new Color(255, 255, 255, 95);
+            g.lineWidth = 2.5;
+            g.circle(0, 0, 31);
+            g.fill();
+            g.stroke();
+            this._orbBtnLabel.string = 'ORB';
+            this._orbSubLabel.string = 'EMPTY';
+            return;
+        }
+
+        const fill =
+            orb === 'speed'
+                ? new Color(255, 162, 16, 245)
+                : orb === 'shield'
+                  ? new Color(32, 206, 252, 245)
+                  : new Color(152, 88, 252, 245);
+        g.fillColor = new Color(14, 24, 52, 110);
+        g.circle(0, -4, 33);
+        g.fill();
+        g.fillColor = fill;
+        g.strokeColor = WHITE_COLOR;
+        g.lineWidth = 3.5;
+        g.circle(0, 0, 32);
+        g.fill();
+        g.stroke();
+
+        this._orbBtnLabel.string = orb === 'speed' ? 'TURBO' : orb === 'shield' ? 'SHIELD' : 'FREEZE';
+        this._orbSubLabel.string = 'TAP!';
+    }
+
+    private _updateLeaderboard(top3: readonly LeaderboardEntry[], playerRank: LeaderboardEntry | null): void {
+        const rowsToShow: (LeaderboardEntry | null)[] = [
+            top3[0] ?? null,
+            top3[1] ?? null,
+            top3[2] ?? null,
+            playerRank && playerRank.rank > 3 ? playerRank : null,
+        ];
+
+        for (let i = 0; i < 4; i++) {
             const row = this._lbRows[i];
-            if (i >= entries.length) {
+            const e = rowsToShow[i];
+            if (!e) {
                 if (row.lastActive) {
                     row.root.active = false;
                     row.lastActive = false;
                 }
                 continue;
             }
-            const e = entries[i];
             if (!row.lastActive) {
                 row.root.active = true;
                 row.lastActive = true;
             }
 
-            if (row.lastIsPlayer !== e.isPlayer) {
+            if (row.lastHexCss !== e.hexCss || row.lastIsPlayer !== e.isPlayer) {
+                row.lastHexCss = e.hexCss;
                 row.lastIsPlayer = e.isPlayer;
                 row.bg.clear();
-                if (e.isPlayer) {
-                    row.bg.fillColor = LB_PLAYER_BG_COLOR;
-                    row.bg.roundRect(-86, -10, 172, 20, 7);
-                    row.bg.fill();
-                }
-                row.nameLabel.color = e.isPlayer ? LB_PLAYER_COLOR : LB_BOT_COLOR;
+                this._tmpColor.fromHEX(e.hexCss);
+                row.bg.fillColor = this._tmpColor;
+                row.bg.strokeColor = e.isPlayer ? GOLD_COLOR : WHITE_COLOR;
+                row.bg.lineWidth = e.isPlayer ? 2.5 : 1.5;
+                row.bg.roundRect(-72, -12, 144, 24, 11);
+                row.bg.fill();
+                row.bg.stroke();
             }
 
-            if (row.lastHexCss !== e.hexCss) {
-                row.lastHexCss = e.hexCss;
-                row.dot.clear();
-                this._tmpDotColor.fromHEX(e.hexCss);
-                row.dot.fillColor = this._tmpDotColor;
-                row.dot.circle(0, 0, 5);
-                row.dot.fill();
+            const rankText = e.rank === 1 ? '#1' : `${e.rank}`;
+            if (row.lastRankText !== rankText) {
+                row.lastRankText = rankText;
+                row.rankLabel.string = rankText;
             }
 
-            const nameText = i === 0 ? `* ${e.name}` : `${i + 1}. ${e.name}`;
-            if (row.lastNameText !== nameText) {
-                row.lastNameText = nameText;
-                row.nameLabel.string = nameText;
+            if (row.lastNameText !== e.name) {
+                row.lastNameText = e.name;
+                row.nameLabel.string = e.name;
             }
 
             const pctText = `${e.percent.toFixed(1)}%`;
@@ -522,8 +758,10 @@ export class HudView {
     private _updateNameTags(
         contestants: readonly ContestantState[],
         leaderId: number | null,
-        cameraCtrl: CameraFollowController
+        cameraCtrl: CameraFollowController,
+        renderAlpha: number
     ): void {
+        const a = renderAlpha < 0 ? 0 : renderAlpha > 1 ? 1 : renderAlpha;
         const seen = this._seenTagIds;
         seen.clear();
         const halfW = this._canvasTransform.width * 0.52;
@@ -537,7 +775,7 @@ export class HudView {
 
             let entry = this._nameTags.get(c.id);
             if (!entry) {
-                const lbl = UIBuilder.createLabel(`Tag_${c.id}`, this._nameTagRoot, c.name, 14, TAG_BOT_COLOR, {
+                const lbl = UIBuilder.createLabel(`Tag_${c.id}`, this._nameTagRoot, c.name, 13, TAG_BOT_COLOR, {
                     bold: true,
                     outlineColor: new Color(20, 28, 44, 220),
                     outlineWidth: 2.5,
@@ -552,18 +790,19 @@ export class HudView {
                 continue;
             }
 
-            // Cheap XZ offscreen rejection before 3D->2D projection
+            const rx = c.prevX + (c.x - c.prevX) * a;
+            const rz = c.prevZ + (c.z - c.prevZ) * a;
+
             if (c.isBot) {
-                const dx = c.x - camX;
-                const dz = c.z - camZ;
+                const dx = rx - camX;
+                const dz = rz - camZ;
                 if (Math.abs(dx) > TAG_CULL_HALF_X || dz < TAG_CULL_NORTH_Z || dz > TAG_CULL_SOUTH_Z) {
                     if (entry.label.node.active) entry.label.node.active = false;
                     continue;
                 }
             }
 
-            // Match compact in-arena character height (~2.06 world units above ground)
-            this._tmpWorldPos.set(c.x, 2.06, c.z);
+            this._tmpWorldPos.set(rx, 2.06, rz);
             cameraCtrl.camera.convertToUINode(this._tmpWorldPos, this._nameTagRoot, this._tmpScreenPos);
 
             const onScreen =
