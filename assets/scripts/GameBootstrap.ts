@@ -21,6 +21,7 @@ import {
     screen,
     view,
 } from 'cc';
+import { DEBUG, DEV, PREVIEW } from 'cc/env';
 import { SoundSynth } from './audio/SoundSynth';
 import { ArenaShapeId, getArenaShapeMeta } from './config/ArenaShapes';
 import {
@@ -67,6 +68,7 @@ const { ccclass } = _decorator;
 
 const FIXED_SIM_DT = 1 / 60;
 const MAX_FIXED_SUBSTEPS = 3;
+const QA_TELEMETRY_ENABLED = Boolean(DEBUG || DEV || PREVIEW);
 
 const ORB_VFX_RGB: Record<OrbType, RGB> = {
     speed: { r: 255, g: 168, b: 22 },
@@ -1320,7 +1322,7 @@ export class GameBootstrap extends Component {
     }
 
     private _publishQA(forceRefreshCollections: boolean = false): void {
-        if (typeof window === 'undefined') return;
+        if (!QA_TELEMETRY_ENABLED || typeof window === 'undefined') return;
 
         if (!this._qaTelemetry) {
             this._qaTelemetry = {

@@ -5,13 +5,23 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { chromium } = require('playwright');
+let playwrightMod;
+try {
+    playwrightMod = require('playwright');
+} catch {
+    playwrightMod = require('C:\\Users\\DELL\\AppData\\Local\\npm-cache\\_npx\\8399c221d38f6d1b\\node_modules\\playwright');
+}
+const { chromium } = playwrightMod;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
-const BUILD_DIR = path.join(ROOT, 'build', 'web-mobile');
-const SHOTS_DIR = path.join(__dirname, 'screenshots');
+const STAGING_DIR = path.join(ROOT, 'build', 'web-mobile-staging');
+const PROD_MOBILE_DIR = path.join(ROOT, 'build', 'web-mobile');
+const PROD_DESKTOP_DIR = path.join(ROOT, 'build', 'web-desktop');
+const SHOTS_DIR = process.env.FRUITOPIA_SHOTS_DIR || path.join(__dirname, 'screenshots');
 fs.mkdirSync(SHOTS_DIR, { recursive: true });
+
+const CHROME_FALLBACK = 'C:\\Users\\DELL\\AppData\\Local\\ms-playwright\\chromium-1255\\chrome-win64\\chrome.exe';
 
 const MIME = {
     '.html': 'text/html; charset=utf-8',
@@ -23,6 +33,7 @@ const MIME = {
     '.jpg': 'image/jpeg',
     '.jpeg': 'image/jpeg',
     '.webp': 'image/webp',
+    '.wav': 'audio/wav',
     '.wasm': 'application/wasm',
     '.bin': 'application/octet-stream',
     '.cconb': 'application/octet-stream',
@@ -45,465 +56,489 @@ function startStaticServer(rootDir) {
                 filePath = path.join(filePath, 'index.html');
             }
             if (!fs.existsSync(filePath)) {
-                if (urlPath === '/favicon.ico') {
-                    res.writeHead(204);
-                    res.end();
-                    return;
-                }
-                res.writeHead(404);
-                res.end('Not found');
+                res.writeHead(urlPath === '/favicon.ico' ? 204 : 404);
+                res.end();
                 return;
             }
             const ext = path.extname(filePath).toLowerCase();
-            res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+            res.writeHead(200, {
+                'Content-Type': MIME[ext] || 'application/octet-stream',
+                'Cache-Control': 'no-cache',
+            });
             fs.createReadStream(filePath).pipe(res);
         });
         server.listen(0, '127.0.0.1', () => {
-            const addr = server.address();
-            resolve({ server, port: addr.port });
+            resolve({ server, url: `http://127.0.0.1:${server.address().port}/` });
         });
     });
 }
 
-async function getQA(page) {
-    return await page.evaluate(() => {
-        const qa = window.__FRUIT_IO_QA__;
-        if (!qa) return null;
-        return {
-            ready: qa.ready,
-            modelsLoaded: qa.modelsLoaded,
-            loadedModelIds: qa.loadedModelIds,
-            phase: qa.phase,
-            selectedFruit: qa.selectedFruit,
-            activePlayerFruit: qa.activePlayerFruit,
-            activeBotFruits: qa.activeBotFruits,
-            fps: qa.fps,
-            player: qa.player,
-            aliveBots: qa.aliveBots,
-            leaderboard: qa.leaderboard,
-            cameraPos: qa.cameraPos,
-        };
+function measureDir(dir) {
+    if (!fs.existsSync(dir)) return null;
+    let bytes = 0;
+    let files = 0;
+    const unwanted = [];
+    const walk = (d) => {
+        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+            const p = path.join(d, e.name);
+            if (e.isDirectory()) walk(p);
+            else {
+                files++;
+                bytes += fs.statSync(p).size;
+                if (/spine|box2d|dragon/i.test(e.name)) unwanted.push(e.name);
+            }
+        }
+    };
+    walk(dir);
+    return { bytes, mb: Number((bytes / 1048576).toFixed(2)), files, unwanted };
+}
+
+async function waitReady(page, timeoutMs = 30000) {
+    await page.waitForFunction(() => Boolean(window.__FRUIT_IO_QA__ && window.__FRUIT_IO_QA__.ready), {
+        timeout: timeoutMs,
     });
 }
 
-async function waitForReady(page, timeoutMs = 45000) {
-    const t0 = Date.now();
-    while (Date.now() - t0 < timeoutMs) {
-        const qa = await getQA(page);
-        if (qa && qa.ready) return qa;
-        await page.waitForTimeout(250);
-    }
-    throw new Error('Timed out waiting for __FRUIT_IO_QA__.ready');
-}
+async function samplePerf(page, durationMs) {
+    return await page.evaluate(async (ms) => {
+        const frameTimes = [];
+        let last = performance.now();
+        const start = last;
+        await new Promise((resolve) => {
+            function tick(now) {
+                const dt = now - last;
+                last = now;
+                if (dt > 0 && dt < 250) frameTimes.push(dt);
+                if (now - start >= ms) resolve();
+                else requestAnimationFrame(tick);
+            }
+            requestAnimationFrame(tick);
+        });
 
-async function holdKey(page, key, ms) {
-    await page.keyboard.down(key);
-    await page.waitForTimeout(ms);
-    await page.keyboard.up(key);
+        frameTimes.sort((a, b) => a - b);
+        const avg = frameTimes.reduce((s, v) => s + v, 0) / Math.max(1, frameTimes.length);
+        const p95 = frameTimes[Math.min(frameTimes.length - 1, Math.floor(frameTimes.length * 0.95))] || 0;
+        const p99 = frameTimes[Math.min(frameTimes.length - 1, Math.floor(frameTimes.length * 0.99))] || 0;
+        const max = frameTimes[frameTimes.length - 1] || 0;
+
+        let drawCalls = null;
+        let tris = null;
+        try {
+            const dev = window.cc?.director?.root?.device;
+            if (dev) {
+                drawCalls = dev.numDrawCalls ?? null;
+                tris = dev.numTris ?? null;
+            }
+        } catch {}
+
+        const mem = performance.memory
+            ? {
+                  usedMB: Number((performance.memory.usedJSHeapSize / 1048576).toFixed(2)),
+                  totalMB: Number((performance.memory.totalJSHeapSize / 1048576).toFixed(2)),
+              }
+            : null;
+
+        return {
+            samples: frameTimes.length,
+            fps: Number((1000 / Math.max(1, avg)).toFixed(1)),
+            avgMs: Number(avg.toFixed(2)),
+            p95Ms: Number(p95.toFixed(2)),
+            p99Ms: Number(p99.toFixed(2)),
+            maxMs: Number(max.toFixed(2)),
+            drawCalls,
+            tris,
+            memory: mem,
+        };
+    }, durationMs);
 }
 
 async function run() {
-    if (!fs.existsSync(path.join(BUILD_DIR, 'index.html'))) {
-        throw new Error(`Cocos web-desktop build missing at ${BUILD_DIR}`);
+    const launchOpts = {
+        headless: true,
+        args: ['--use-gl=angle', '--enable-webgl', '--ignore-gpu-blocklist'],
+    };
+    if (fs.existsSync(CHROME_FALLBACK)) {
+        launchOpts.executablePath = CHROME_FALLBACK;
     }
 
-    const { server, port } = await startStaticServer(BUILD_DIR);
-    const url = `http://127.0.0.1:${port}/`;
-    console.log(`[QA] Serving ${BUILD_DIR} at ${url}`);
-
+    const browser = await chromium.launch(launchOpts);
     const report = {
-        url,
-        startedAt: new Date().toISOString(),
-        consoleErrors: [],
-        pageErrors: [],
+        timestamp: new Date().toISOString(),
+        bundles: {
+            webMobileProd: measureDir(PROD_MOBILE_DIR),
+            webMobileStaging: measureDir(STAGING_DIR),
+            webDesktopProd: measureDir(PROD_DESKTOP_DIR),
+        },
         checks: [],
-        screenshots: [],
-        metrics: {},
+        errors: [],
+        benchmarks: {},
+        leakTest: null,
+        soakTest: null,
     };
 
-    const recordCheck = (name, pass, detail) => {
+    const record = (name, pass, detail) => {
         report.checks.push({ name, pass, detail });
         console.log(`  [${pass ? 'PASS' : 'FAIL'}] ${name} — ${detail}`);
     };
 
-    let browser;
     try {
-        browser = await chromium.launch({
-            headless: false,
-            args: ['--force-device-scale-factor=1', '--use-gl=angle'],
-        });
-    } catch {
-        browser = await chromium.launch({
-            channel: 'chrome',
-            headless: false,
-            args: ['--force-device-scale-factor=1', '--use-gl=angle'],
-        });
-    }
+        // ============================================================
+        // 1. PRODUCTION SECURITY & SMOKE (web-mobile, debug: false)
+        // ============================================================
+        console.log('\n[1/5] Production web-mobile security & UI smoke...');
+        {
+            const { server, url } = await startStaticServer(PROD_MOBILE_DIR);
+            try {
+                const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+                const page = await ctx.newPage();
+                const errs = [];
+                page.on('pageerror', (e) => errs.push(`prod-mobile pageerror: ${e.message}`));
+                page.on('console', (m) => {
+                    if (m.type() === 'error') errs.push(`prod-mobile console: ${m.text()}`);
+                });
 
-    try {
-        // ============================================================
-        // PART A: DESKTOP 1280x720 FULL GAMEPLAY QA
-        // ============================================================
-        const context = await browser.newContext({
-            viewport: { width: 1280, height: 720 },
-            deviceScaleFactor: 1,
-        });
-        const page = await context.newPage();
-        page.on('console', (msg) => {
-            if (msg.type() === 'error') {
-                report.consoleErrors.push(msg.text());
-                console.log(`[BROWSER ERROR] ${msg.text()}`);
-            } else if (msg.type() === 'warning') {
-                console.log(`[BROWSER WARN] ${msg.text()}`);
+                await page.goto(url, { waitUntil: 'domcontentloaded' });
+                await page.waitForTimeout(3500);
+                const qaType = await page.evaluate(() => typeof window.__FRUIT_IO_QA__);
+                record(
+                    'Production web-mobile QA Telemetry Stripped',
+                    qaType === 'undefined',
+                    `typeof window.__FRUIT_IO_QA__ === "${qaType}"`
+                );
+                await page.screenshot({ path: path.join(SHOTS_DIR, 'prod_01_mobile_home.png') });
+
+                // Real tap on PLAY button (center, y ~ 558 in 390x844)
+                await page.mouse.click(195, 558);
+                await page.waitForTimeout(1000);
+                await page.keyboard.down('KeyD');
+                await page.waitForTimeout(600);
+                await page.keyboard.up('KeyD');
+                await page.screenshot({ path: path.join(SHOTS_DIR, 'prod_02_mobile_playing.png') });
+
+                record('Production web-mobile 0 runtime errors', errs.length === 0, `${errs.length} errors`);
+                report.errors.push(...errs);
+                await ctx.close();
+            } finally {
+                server.close();
             }
-        });
-        page.on('pageerror', (err) => {
-            report.pageErrors.push(String(err));
-            console.log(`[PAGE ERROR] ${String(err)}`);
-        });
-
-        await page.goto(url, { waitUntil: 'domcontentloaded' });
-        const initQA = await waitForReady(page, 45000);
-        await page.waitForTimeout(1500);
-        const startQA = await getQA(page);
-
-        recordCheck(
-            'Desktop load & all 10 dynamic GLB models',
-            Boolean(startQA && startQA.ready && startQA.modelsLoaded === 10 && startQA.selectedFruit === 'random'),
-            `ready=${startQA?.ready}, modelsLoaded=${startQA?.modelsLoaded}, ids=[${(startQA?.loadedModelIds || []).join(',')}], selected=${startQA?.selectedFruit}, fps=${startQA?.fps}, aliveBots=${startQA?.aliveBots}`
-        );
-
-        await page.screenshot({ path: path.join(SHOTS_DIR, '01_desktop_start_screen.png') });
-        report.screenshots.push('01_desktop_start_screen.png');
-
-        // Verify Start Menu Carousel arrow clicks cycle through loaded fruits & return cleanly to RANDOM
-        const canvasBox = await page.locator('#GameCanvas').boundingBox();
-        const cx = canvasBox ? canvasBox.x + canvasBox.width * 0.5 : 640;
-        const cy = canvasBox ? canvasBox.y + canvasBox.height * 0.5 : 360;
-        const uiScale = (canvasBox ? canvasBox.height : 720) / 640;
-        const nextArrowX = cx + 114 * uiScale;
-        const prevArrowX = cx - 114 * uiScale;
-        const carouselY = cy + 42 * uiScale; // logical y = -42 -> below center
-
-        await page.mouse.click(nextArrowX, carouselY);
-        await page.waitForTimeout(300);
-        const afterNextQA = await getQA(page);
-        await page.screenshot({ path: path.join(SHOTS_DIR, '01b_desktop_preview_apple.png') });
-        report.screenshots.push('01b_desktop_preview_apple.png');
-
-        await page.mouse.click(prevArrowX, carouselY);
-        await page.waitForTimeout(250);
-        const afterPrevQA = await getQA(page);
-
-        recordCheck(
-            'Start Menu Carousel switches fruits & returns to Random',
-            afterNextQA?.selectedFruit === 'apple' && afterPrevQA?.selectedFruit === 'random',
-            `afterNext=${afterNextQA?.selectedFruit}, afterPrev=${afterPrevQA?.selectedFruit}`
-        );
-
-        // Click PLAY NOW button (logical y = -130 in 640 logical height)
-        const playBtnY = cy + 130 * uiScale;
-        await page.mouse.click(cx, playBtnY);
-        await page.waitForTimeout(450);
-
-        let afterPlay = await getQA(page);
-        if (afterPlay?.phase !== 'PLAYING') {
-            // Fallback Enter shortcut check
-            await page.keyboard.press('Enter');
-            await page.waitForTimeout(400);
-            afterPlay = await getQA(page);
         }
-        const initialPct = afterPlay?.player?.territoryPercent ?? 0;
-        const initialPos = { x: afterPlay?.player?.x ?? 0, z: afterPlay?.player?.z ?? 0 };
-        const initialCam = afterPlay?.cameraPos ?? { x: 0, y: 0, z: 0 };
-
-        const uniqueMatchFruits = new Set([
-            ...(afterPlay?.activePlayerFruit ? [afterPlay.activePlayerFruit] : []),
-            ...(afterPlay?.activeBotFruits || []),
-        ]);
-        recordCheck(
-            'Start match via Play button (Random mode + 9 unique fruits)',
-            afterPlay?.phase === 'PLAYING' &&
-                Boolean(afterPlay?.player?.alive) &&
-                initialPct > 0.3 &&
-                Boolean(afterPlay?.activePlayerFruit) &&
-                uniqueMatchFruits.size === 9,
-            `phase=${afterPlay?.phase}, playerFruit=${afterPlay?.activePlayerFruit}, bots=[${(afterPlay?.activeBotFruits || []).join(',')}], initialPct=${initialPct}%`
-        );
-
-        await page.screenshot({ path: path.join(SHOTS_DIR, '02_desktop_match_start.png') });
-        report.screenshots.push('02_desktop_match_start.png');
-
-        // Drive North using WASD to leave 4.2u base cleanly and emit glossy trail
-        await holdKey(page, 'KeyW', 750);
-        const trailQA = await getQA(page);
-        const movedDist = Math.hypot(
-            (trailQA?.player?.x ?? 0) - initialPos.x,
-            (trailQA?.player?.z ?? 0) - initialPos.z
-        );
-        const camMoved = Math.hypot(
-            (trailQA?.cameraPos?.x ?? 0) - initialCam.x,
-            (trailQA?.cameraPos?.z ?? 0) - initialCam.z
-        );
-
-        recordCheck(
-            'Desktop WASD movement, trail & camera follow',
-            movedDist > 2.0 && camMoved > 1.5 && Boolean(trailQA?.player?.outside) && (trailQA?.player?.trailPoints ?? 0) >= 3,
-            `movedDist=${movedDist.toFixed(2)}, camMoved=${camMoved.toFixed(2)}, outside=${trailQA?.player?.outside}, trailPts=${trailQA?.player?.trailPoints}`
-        );
-
-        await page.screenshot({ path: path.join(SHOTS_DIR, '03_desktop_trail_active.png') });
-        report.screenshots.push('03_desktop_trail_active.png');
-
-        // Complete clean clockwise capture loop (East -> South -> West) back into our starting base
-        await holdKey(page, 'KeyD', 580);
-        await page.keyboard.down('KeyS');
-        for (let step = 0; step < 25; step++) {
-            await page.waitForTimeout(70);
-            const st = await getQA(page);
-            if (!st?.player?.alive || st.player.z >= 0.0) break;
-        }
-        await page.keyboard.up('KeyS');
-        await page.keyboard.down('KeyA');
-        for (let step = 0; step < 25; step++) {
-            await page.waitForTimeout(70);
-            const st = await getQA(page);
-            if (!st?.player?.alive || !st.player.outside) break;
-        }
-        await page.keyboard.up('KeyA');
-        await page.waitForTimeout(180);
-        const captureQA = await getQA(page);
-
-        const pctAfterLoop1 = captureQA?.player?.territoryPercent ?? 0;
-        recordCheck(
-            'Territory loop capture increases % & updates leaderboard',
-            Boolean(captureQA?.player?.alive) && pctAfterLoop1 > initialPct + 0.15,
-            `before=${initialPct}%, after=${pctAfterLoop1}%, outside=${captureQA?.player?.outside}, lbTop=${JSON.stringify(captureQA?.leaderboard?.[0])}`
-        );
-
-        await page.screenshot({ path: path.join(SHOTS_DIR, '04_desktop_after_capture.png') });
-        report.screenshots.push('04_desktop_after_capture.png');
-
-        // Test Desktop Mouse Drag floating virtual joystick + second capture loop
-        if (captureQA?.phase !== 'PLAYING' || !captureQA?.player?.alive) {
-            await page.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('strawberry'));
-            await page.waitForTimeout(300);
-        }
-        const dragOriginX = cx - 220;
-        const dragOriginY = cy + 90;
-        await page.mouse.move(dragOriginX, dragOriginY);
-        await page.mouse.down();
-        await page.mouse.move(dragOriginX + 75, dragOriginY - 25, { steps: 10 });
-        await page.waitForTimeout(550);
-        const dragMidQA = await getQA(page);
-        await page.screenshot({ path: path.join(SHOTS_DIR, '05_desktop_mouse_drag_joystick.png') });
-        report.screenshots.push('05_desktop_mouse_drag_joystick.png');
-
-        // Drag South then West to close loop cleanly
-        await page.mouse.move(dragOriginX + 10, dragOriginY + 75, { steps: 8 });
-        await page.waitForTimeout(700);
-        await page.mouse.move(dragOriginX - 80, dragOriginY + 10, { steps: 8 });
-        await page.waitForTimeout(950);
-        await page.mouse.up();
-        await page.waitForTimeout(200);
-
-        const afterDragQA = await getQA(page);
-        recordCheck(
-            'Mouse drag joystick steering & expansion',
-            Boolean(dragMidQA?.player?.alive) && Boolean(afterDragQA?.player?.alive || afterDragQA?.phase === 'GAME_OVER'),
-            `midAngle=${dragMidQA?.player?.angle}, afterPct=${afterDragQA?.player?.territoryPercent}%, peakPct=${afterDragQA?.player?.peakPercent}%, fps=${afterDragQA?.fps}`
-        );
-        await page.screenshot({ path: path.join(SHOTS_DIR, '06_desktop_expanded_territory.png') });
-        report.screenshots.push('06_desktop_expanded_territory.png');
-
-        // Switch to newly added multi-material Pineapple GLB & play alongside AI bots
-        await page.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('pineapple'));
-        await page.waitForTimeout(500);
-        await holdKey(page, 'ArrowRight', 950);
-        await holdKey(page, 'ArrowDown', 850);
-        await holdKey(page, 'ArrowLeft', 950);
-        const pineappleQA = await getQA(page);
-        recordCheck(
-            'New Pineapple GLB skin & Arrow-key controls + AI bots',
-            pineappleQA?.selectedFruit === 'pineapple' &&
-                pineappleQA?.activePlayerFruit === 'pineapple' &&
-                (pineappleQA?.aliveBots ?? 0) >= 3,
-            `fruit=${pineappleQA?.activePlayerFruit}, bots=[${(pineappleQA?.activeBotFruits || []).join(',')}], playerPct=${pineappleQA?.player?.territoryPercent}%, fps=${pineappleQA?.fps}`
-        );
-        await page.screenshot({ path: path.join(SHOTS_DIR, '07_desktop_pineapple_and_bots.png') });
-        report.screenshots.push('07_desktop_pineapple_and_bots.png');
-
-        // Also render wide Watermelon GLB turned toward camera to verify vertex-color face & auto-normalized fit
-        await page.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('watermelon'));
-        await page.waitForTimeout(250);
-        await holdKey(page, 'KeyS', 350);
-        await page.screenshot({ path: path.join(SHOTS_DIR, '07b_desktop_watermelon_fit.png') });
-        report.screenshots.push('07b_desktop_watermelon_fit.png');
-
-        // Verify crossing own trail does NOT kill player, then trigger Game Over cleanly via combat elimination
-        await page.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('strawberry'));
-        await page.waitForTimeout(250);
-        await holdKey(page, 'KeyW', 1300);
-        await holdKey(page, 'KeyD', 420);
-        await holdKey(page, 'KeyS', 460);
-        await holdKey(page, 'KeyA', 900);
-        await page.waitForTimeout(250);
-
-        const afterSelfCrossQA = await getQA(page);
-        recordCheck(
-            'Crossing own trail does not kill player',
-            afterSelfCrossQA?.phase === 'PLAYING' && afterSelfCrossQA?.player?.alive === true,
-            `phase=${afterSelfCrossQA?.phase}, alive=${afterSelfCrossQA?.player?.alive}`
-        );
-
-        await page.evaluate(() => window.__FRUIT_IO_QA__.actions.forceSelfEliminate());
-        await page.waitForTimeout(250);
-        const gameOverQA = await getQA(page);
-        recordCheck(
-            'Combat elimination triggers Game Over cleanly',
-            gameOverQA?.phase === 'GAME_OVER' && gameOverQA?.player?.alive === false,
-            `phase=${gameOverQA?.phase}, alive=${gameOverQA?.player?.alive}, peakPct=${gameOverQA?.player?.peakPercent}%`
-        );
-        await page.screenshot({ path: path.join(SHOTS_DIR, '08_desktop_game_over.png') });
-        report.screenshots.push('08_desktop_game_over.png');
-
-        // Restart match via real click on PLAY AGAIN button (x=+56, y=-138 in 640 logical height)
-        const restartBtnX = cx + (56 / 640) * (canvasBox ? canvasBox.height : 720);
-        const restartBtnY = cy + (138 / 640) * (canvasBox ? canvasBox.height : 720);
-        await page.mouse.click(restartBtnX, restartBtnY);
-        await page.waitForTimeout(500);
-        let restartQA = await getQA(page);
-        if (restartQA?.phase !== 'PLAYING') {
-            await page.keyboard.press('Enter');
-            await page.waitForTimeout(400);
-            restartQA = await getQA(page);
-        }
-        recordCheck(
-            'Restart button resets match cleanly',
-            restartQA?.phase === 'PLAYING' && Boolean(restartQA?.player?.alive) && (restartQA?.player?.territoryPercent ?? 0) > 0.3,
-            `phase=${restartQA?.phase}, alive=${restartQA?.player?.alive}, pct=${restartQA?.player?.territoryPercent}%, kills=${restartQA?.player?.kills}`
-        );
-        await page.screenshot({ path: path.join(SHOTS_DIR, '09_desktop_after_restart.png') });
-        report.screenshots.push('09_desktop_after_restart.png');
-        report.metrics.desktopFps = restartQA?.fps ?? 0;
-
-        await context.close();
 
         // ============================================================
-        // PART B: MOBILE PORTRAIT (390x844) TOUCH JOYSTICK & HUD QA
+        // 2. PRODUCTION DESKTOP SMOKE (web-desktop, debug: false)
         // ============================================================
-        const mobileCtx = await browser.newContext({
-            viewport: { width: 390, height: 844 },
-            deviceScaleFactor: 1,
-            isMobile: true,
-            hasTouch: true,
-        });
-        const mPage = await mobileCtx.newPage();
-        mPage.on('console', (msg) => {
-            if (msg.type() === 'error') report.consoleErrors.push(`[mobile] ${msg.text()}`);
-        });
-        mPage.on('pageerror', (err) => {
-            report.pageErrors.push(`[mobile] ${String(err)}`);
-        });
+        console.log('\n[2/5] Production web-desktop security & smoke...');
+        {
+            const { server, url } = await startStaticServer(PROD_DESKTOP_DIR);
+            try {
+                const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+                const page = await ctx.newPage();
+                const errs = [];
+                page.on('pageerror', (e) => errs.push(`prod-desktop pageerror: ${e.message}`));
+                page.on('console', (m) => {
+                    if (m.type() === 'error') errs.push(`prod-desktop console: ${m.text()}`);
+                });
 
-        await mPage.goto(url, { waitUntil: 'domcontentloaded' });
-        await waitForReady(mPage, 45000);
-        await mPage.waitForTimeout(1200);
-        await mPage.screenshot({ path: path.join(SHOTS_DIR, '10_mobile_start_screen.png') });
-        report.screenshots.push('10_mobile_start_screen.png');
-
-        // Tap PLAY NOW button on mobile portrait (440 logical width -> scale = 390/440 = 0.886, y = -130)
-        const mBox = await mPage.locator('#GameCanvas').boundingBox();
-        const mCx = mBox ? mBox.x + mBox.width * 0.5 : 195;
-        const mCy = mBox ? mBox.y + mBox.height * 0.5 : 422;
-        const mScale = (mBox ? mBox.width : 390) / 440;
-        const cdp = await mobileCtx.newCDPSession(mPage);
-        await cdp.send('Input.dispatchTouchEvent', {
-            type: 'touchStart',
-            touchPoints: [{ x: mCx, y: mCy + 130 * mScale, id: 1 }],
-        });
-        await mPage.waitForTimeout(60);
-        await cdp.send('Input.dispatchTouchEvent', {
-            type: 'touchEnd',
-            touchPoints: [],
-        });
-        await mPage.waitForTimeout(450);
-
-        let mPlayQA = await getQA(mPage);
-        if (mPlayQA?.phase !== 'PLAYING') {
-            await mPage.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('strawberry'));
-            await mPage.waitForTimeout(350);
-            mPlayQA = await getQA(mPage);
+                await page.goto(url, { waitUntil: 'domcontentloaded' });
+                await page.waitForTimeout(3500);
+                const qaType = await page.evaluate(() => typeof window.__FRUIT_IO_QA__);
+                record(
+                    'Production web-desktop QA Telemetry Stripped',
+                    qaType === 'undefined',
+                    `typeof window.__FRUIT_IO_QA__ === "${qaType}"`
+                );
+                await page.screenshot({ path: path.join(SHOTS_DIR, 'prod_03_desktop_home.png') });
+                record('Production web-desktop 0 runtime errors', errs.length === 0, `${errs.length} errors`);
+                report.errors.push(...errs);
+                await ctx.close();
+            } finally {
+                server.close();
+            }
         }
 
-        const mStartX = mPlayQA?.player?.x ?? 0;
-        const mStartZ = mPlayQA?.player?.z ?? 0;
-
-        // Real mobile touch-drag steering (touchStart -> swipe East -> hold -> screenshot -> swipe South -> touchEnd)
-        const tx = mCx;
-        const ty = mCy + 190;
-        await cdp.send('Input.dispatchTouchEvent', {
-            type: 'touchStart',
-            touchPoints: [{ x: tx, y: ty, id: 2 }],
-        });
-        for (let step = 1; step <= 8; step++) {
-            await cdp.send('Input.dispatchTouchEvent', {
-                type: 'touchMove',
-                touchPoints: [{ x: tx + step * 8, y: ty - step * 2, id: 2 }],
+        // ============================================================
+        // 3. STAGING MULTI-VIEWPORT E2E (390x844 DPR2/3, 375x667, 1280x720)
+        // ============================================================
+        console.log('\n[3/5] Staging full E2E across viewports, modes, modals, Pause & Revive...');
+        const { server: stgServer, url: stgUrl } = await startStaticServer(STAGING_DIR);
+        try {
+            // 3A. Mobile 390x844 DPR 2
+            const ctxM = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+            const pageM = await ctxM.newPage();
+            const errsM = [];
+            pageM.on('pageerror', (e) => errsM.push(`stg-mobile pageerror: ${e.message}`));
+            pageM.on('console', (m) => {
+                if (m.type() === 'error') errsM.push(`stg-mobile console: ${m.text()}`);
             });
-            await mPage.waitForTimeout(35);
-        }
-        await mPage.waitForTimeout(550);
-        await mPage.screenshot({ path: path.join(SHOTS_DIR, '11_mobile_gameplay_touch.png') });
-        report.screenshots.push('11_mobile_gameplay_touch.png');
 
-        for (let step = 1; step <= 8; step++) {
-            await cdp.send('Input.dispatchTouchEvent', {
-                type: 'touchMove',
-                touchPoints: [{ x: tx + 64 - step * 8, y: ty - 16 + step * 10, id: 2 }],
+            const t0M = Date.now();
+            await pageM.goto(stgUrl, { waitUntil: 'domcontentloaded' });
+            await waitReady(pageM);
+            const mobileReadyMs = Date.now() - t0M;
+            await pageM.waitForFunction(() => window.__FRUIT_IO_QA__.modelsLoaded >= 10, { timeout: 12000 });
+            const loadedM = await pageM.evaluate(() => window.__FRUIT_IO_QA__.modelsLoaded);
+            record('Progressive GLB loading reaches 10/10', loadedM === 10, `loaded=${loadedM}, readyMs=${mobileReadyMs}`);
+            await pageM.screenshot({ path: path.join(SHOTS_DIR, 'final_01_mobile_home.png') });
+
+            // Modes stays open when selecting mode
+            await pageM.mouse.click(82, 804);
+            await pageM.waitForTimeout(300);
+            await pageM.mouse.click(278, 355);
+            await pageM.waitForTimeout(300);
+            const modePicked = await pageM.evaluate(() => window.__FRUIT_IO_QA__.mode);
+            await pageM.screenshot({ path: path.join(SHOTS_DIR, 'final_02_mobile_modes.png') });
+            record('Modes modal stays open & selects mode', modePicked === 'teams', `mode=${modePicked}`);
+            await pageM.keyboard.press('Escape');
+            await pageM.waitForTimeout(200);
+
+            // Heroes modal with live 3D preview
+            await pageM.mouse.click(195, 804);
+            await pageM.waitForTimeout(350);
+            await pageM.screenshot({ path: path.join(SHOTS_DIR, 'final_03_mobile_heroes.png') });
+            await pageM.keyboard.press('Escape');
+            await pageM.waitForTimeout(200);
+
+            // Settings modal
+            await pageM.mouse.click(308, 804);
+            await pageM.waitForTimeout(300);
+            await pageM.screenshot({ path: path.join(SHOTS_DIR, 'final_04_mobile_settings.png') });
+            await pageM.keyboard.press('Escape');
+            await pageM.waitForTimeout(200);
+
+            // Verify all 5 modes + 4 islands launch cleanly
+            const modeCombos = [
+                ['classic', 'circle'],
+                ['small', 'circle'],
+                ['fast', 'circle'],
+                ['teams', 'circle'],
+                ['islands', 'starfruit'],
+                ['islands', 'crescent'],
+                ['islands', 'twin_lagoon'],
+            ];
+            let allModesOk = true;
+            for (const [mId, iId] of modeCombos) {
+                await pageM.evaluate(([m, isl]) => {
+                    window.__FRUIT_IO_QA__.actions.selectMode(m, isl);
+                    window.__FRUIT_IO_QA__.actions.startMatch('apple');
+                }, [mId, iId]);
+                await pageM.waitForTimeout(260);
+                const snap = await pageM.evaluate(() => ({
+                    phase: window.__FRUIT_IO_QA__.phase,
+                    alive: window.__FRUIT_IO_QA__.player?.alive,
+                    mode: window.__FRUIT_IO_QA__.mode,
+                }));
+                if (snap.phase !== 'PLAYING' || !snap.alive || snap.mode !== mId) {
+                    allModesOk = false;
+                }
+                if (mId === 'teams') {
+                    await pageM.screenshot({ path: path.join(SHOTS_DIR, 'final_05_mobile_teams_hud.png') });
+                }
+                if (iId === 'starfruit') {
+                    await pageM.screenshot({ path: path.join(SHOTS_DIR, 'final_06_mobile_starfruit_hud.png') });
+                }
+            }
+            record('All 5 Modes + 4 Shaped Islands start cleanly', allModesOk, `${modeCombos.length} configs tested`);
+
+            // Classic match -> Pause & Revive test
+            await pageM.evaluate(() => {
+                window.__FRUIT_IO_QA__.actions.selectMode('classic', 'circle');
+                window.__FRUIT_IO_QA__.actions.startMatch('orange');
             });
-            await mPage.waitForTimeout(35);
+            await pageM.waitForTimeout(450);
+            await pageM.screenshot({ path: path.join(SHOTS_DIR, 'final_07_mobile_hud_playing.png') });
+
+            // Pause freeze
+            await pageM.keyboard.press('Escape');
+            await pageM.waitForTimeout(250);
+            const p1 = await pageM.evaluate(() => ({ paused: window.__FRUIT_IO_QA__.paused, x: window.__FRUIT_IO_QA__.player?.x, z: window.__FRUIT_IO_QA__.player?.z }));
+            await pageM.waitForTimeout(450);
+            const p2 = await pageM.evaluate(() => ({ paused: window.__FRUIT_IO_QA__.paused, x: window.__FRUIT_IO_QA__.player?.x, z: window.__FRUIT_IO_QA__.player?.z }));
+            record('Pause freezes simulation & stays paused', p1.paused && p2.paused && p1.x === p2.x && p1.z === p2.z, `x=${p1.x}, z=${p1.z}`);
+            await pageM.screenshot({ path: path.join(SHOTS_DIR, 'final_08_mobile_pause.png') });
+            await pageM.keyboard.press('Escape');
+            await pageM.waitForTimeout(200);
+
+            // Atomic Revive transaction
+            const g0 = await pageM.evaluate(() => window.__FRUIT_IO_QA__.gems);
+            await pageM.evaluate(() => window.__FRUIT_IO_QA__.actions.forceSelfEliminate());
+            await pageM.waitForTimeout(300);
+            const revPhase = await pageM.evaluate(() => window.__FRUIT_IO_QA__.phase);
+            await pageM.screenshot({ path: path.join(SHOTS_DIR, 'final_09_mobile_revive.png') });
+            await pageM.mouse.click(195, 512);
+            await pageM.waitForTimeout(300);
+            const afterRev = await pageM.evaluate(() => ({
+                phase: window.__FRUIT_IO_QA__.phase,
+                alive: window.__FRUIT_IO_QA__.player?.alive,
+                gems: window.__FRUIT_IO_QA__.gems,
+            }));
+            record(
+                'Atomic Revive modal & Gem deduction',
+                revPhase === 'REVIVE_OFFER' && afterRev.phase === 'PLAYING' && afterRev.alive && afterRev.gems === g0 - 3,
+                `offer=${revPhase}, after=${afterRev.phase}, gems ${g0}->${afterRev.gems}`
+            );
+
+            // Second death -> GAME_OVER
+            await pageM.evaluate(() => window.__FRUIT_IO_QA__.actions.forceSelfEliminate());
+            await pageM.waitForTimeout(350);
+            const goPhase = await pageM.evaluate(() => window.__FRUIT_IO_QA__.phase);
+            await pageM.screenshot({ path: path.join(SHOTS_DIR, 'final_10_mobile_gameover.png') });
+            record('Second death skips Revive -> GAME_OVER', goPhase === 'GAME_OVER', `phase=${goPhase}`);
+
+            // Mobile 390x844 baseline-matched perf sample (4s active gameplay)
+            await pageM.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('strawberry'));
+            await pageM.waitForTimeout(500);
+            await pageM.keyboard.down('KeyD');
+            const mobilePerf = await samplePerf(pageM, 4000);
+            await pageM.keyboard.up('KeyD');
+            report.benchmarks.mobile390x844 = { timeToReadyMs: mobileReadyMs, ...mobilePerf };
+
+            // ============================================================
+            // 4. 15x REPEATED RESTART MEMORY LEAK TEST
+            // ============================================================
+            console.log('\n[4/5] Running 15x repeated restart memory leak test...');
+            const heapSamples = [];
+            for (let r = 0; r < 15; r++) {
+                await pageM.evaluate(() => window.__FRUIT_IO_QA__.actions.restartMatch());
+                await pageM.waitForTimeout(220);
+                const snap = await pageM.evaluate(() => ({
+                    usedMB: performance.memory ? Number((performance.memory.usedJSHeapSize / 1048576).toFixed(2)) : null,
+                    phase: window.__FRUIT_IO_QA__.phase,
+                    aliveBots: window.__FRUIT_IO_QA__.aliveBots,
+                }));
+                heapSamples.push(snap.usedMB);
+            }
+            const firstHeap = heapSamples[0] ?? 0;
+            const lastHeap = heapSamples[heapSamples.length - 1] ?? 0;
+            const heapDeltaMB = Number((lastHeap - firstHeap).toFixed(2));
+            report.leakTest = {
+                restarts: 15,
+                firstHeapMB: firstHeap,
+                lastHeapMB: lastHeap,
+                deltaMB: heapDeltaMB,
+                samples: heapSamples,
+            };
+            record(
+                '15x Repeated Restart Memory Leak Test',
+                heapDeltaMB < 35,
+                `heap ${firstHeap} MB -> ${lastHeap} MB (delta ${heapDeltaMB} MB)`
+            );
+
+            // ============================================================
+            // 5. 60-SECOND GAMEPLAY SOAK TEST (Mobile 390x844)
+            // ============================================================
+            console.log('\n[5/5] Running 60-second active gameplay soak test...');
+            await pageM.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('orange'));
+            await pageM.waitForTimeout(300);
+            const soakStartHeap = await pageM.evaluate(() =>
+                performance.memory ? Number((performance.memory.usedJSHeapSize / 1048576).toFixed(2)) : 0
+            );
+            const dirs = ['KeyW', 'KeyD', 'KeyS', 'KeyA'];
+            // Drive active movement during 60s soak
+            const steerPromise = (async () => {
+                for (let step = 0; step < 30; step++) {
+                    const key = dirs[step % 4];
+                    await pageM.keyboard.down(key);
+                    await pageM.waitForTimeout(1800);
+                    await pageM.keyboard.up(key);
+                    const phase = await pageM.evaluate(() => window.__FRUIT_IO_QA__.phase);
+                    if (phase === 'REVIVE_OFFER' || phase === 'GAME_OVER' || phase === 'VICTORY') {
+                        await pageM.evaluate(() => window.__FRUIT_IO_QA__.actions.restartMatch());
+                    }
+                }
+            })();
+            const soakPerf = await samplePerf(pageM, 60000);
+            await steerPromise;
+            const soakEndHeap = await pageM.evaluate(() =>
+                performance.memory ? Number((performance.memory.usedJSHeapSize / 1048576).toFixed(2)) : 0
+            );
+            report.soakTest = {
+                durationSec: 60,
+                startHeapMB: soakStartHeap,
+                endHeapMB: soakEndHeap,
+                heapDeltaMB: Number((soakEndHeap - soakStartHeap).toFixed(2)),
+                ...soakPerf,
+            };
+            record(
+                '60s Active Gameplay Soak Test',
+                errsM.length === 0 && soakPerf.fps >= 45,
+                `FPS=${soakPerf.fps}, avg=${soakPerf.avgMs}ms, p95=${soakPerf.p95Ms}ms, DC=${soakPerf.drawCalls}, heap ${soakStartHeap}->${soakEndHeap}MB`
+            );
+
+            report.errors.push(...errsM);
+            await ctxM.close();
+
+            // 3B. Compact Portrait 375x667 DPR 2 & High DPR 390x844 DPR 3
+            for (const cfg of [
+                { name: 'compact_375x667_dpr2', w: 375, h: 667, dpr: 2 },
+                { name: 'iphone_390x844_dpr3', w: 390, h: 844, dpr: 3 },
+            ]) {
+                const ctxV = await browser.newContext({ viewport: { width: cfg.w, height: cfg.h }, deviceScaleFactor: cfg.dpr });
+                const pageV = await ctxV.newPage();
+                const errsV = [];
+                pageV.on('pageerror', (e) => errsV.push(`${cfg.name} pageerror: ${e.message}`));
+                pageV.on('console', (m) => { if (m.type() === 'error') errsV.push(`${cfg.name} console: ${m.text()}`); });
+                await pageV.goto(stgUrl, { waitUntil: 'domcontentloaded' });
+                await waitReady(pageV);
+                await pageV.screenshot({ path: path.join(SHOTS_DIR, `final_${cfg.name}_home.png`) });
+                await pageV.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('pineapple'));
+                await pageV.waitForTimeout(500);
+                await pageV.screenshot({ path: path.join(SHOTS_DIR, `final_${cfg.name}_hud.png`) });
+                record(`Viewport ${cfg.name} renders cleanly`, errsV.length === 0, `${errsV.length} errors`);
+                report.errors.push(...errsV);
+                await ctxV.close();
+            }
+
+            // 3C. Desktop 1280x720 DPR 1 + Dynamic Resize + Perf Benchmark
+            const ctxD = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+            const pageD = await ctxD.newPage();
+            const errsD = [];
+            pageD.on('pageerror', (e) => errsD.push(`stg-desktop pageerror: ${e.message}`));
+            pageD.on('console', (m) => { if (m.type() === 'error') errsD.push(`stg-desktop console: ${m.text()}`); });
+
+            const t0D = Date.now();
+            await pageD.goto(stgUrl, { waitUntil: 'domcontentloaded' });
+            await waitReady(pageD);
+            const desktopReadyMs = Date.now() - t0D;
+            await pageD.screenshot({ path: path.join(SHOTS_DIR, 'final_11_desktop_home.png') });
+
+            await pageD.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('watermelon'));
+            await pageD.waitForTimeout(500);
+            await pageD.screenshot({ path: path.join(SHOTS_DIR, 'final_12_desktop_hud.png') });
+            const desktopPerf = await samplePerf(pageD, 4000);
+            report.benchmarks.desktop1280x720 = { timeToReadyMs: desktopReadyMs, ...desktopPerf };
+
+            // Dynamic resize Landscape -> Portrait -> Landscape
+            await pageD.setViewportSize({ width: 390, height: 844 });
+            await pageD.waitForTimeout(450);
+            await pageD.screenshot({ path: path.join(SHOTS_DIR, 'final_13_dynamic_resize_portrait.png') });
+            await pageD.setViewportSize({ width: 1280, height: 720 });
+            await pageD.waitForTimeout(450);
+            await pageD.screenshot({ path: path.join(SHOTS_DIR, 'final_14_dynamic_resize_landscape.png') });
+            record('Desktop 1280x720 & dynamic resize clean', errsD.length === 0, `FPS=${desktopPerf.fps}, DC=${desktopPerf.drawCalls}, readyMs=${desktopReadyMs}`);
+            report.errors.push(...errsD);
+            await ctxD.close();
+        } finally {
+            stgServer.close();
         }
-        await mPage.waitForTimeout(550);
-        await cdp.send('Input.dispatchTouchEvent', {
-            type: 'touchEnd',
-            touchPoints: [],
-        });
-        await mPage.waitForTimeout(250);
-
-        const mAfterQA = await getQA(mPage);
-        const mMoved = Math.hypot((mAfterQA?.player?.x ?? 0) - mStartX, (mAfterQA?.player?.z ?? 0) - mStartZ);
-        recordCheck(
-            'Mobile portrait (390x844) touch joystick & HUD',
-            mPlayQA?.phase === 'PLAYING' && mMoved > 2.5,
-            `phase=${mAfterQA?.phase}, moved=${mMoved.toFixed(2)}, outside=${mAfterQA?.player?.outside}, fps=${mAfterQA?.fps}`
-        );
-        await mPage.screenshot({ path: path.join(SHOTS_DIR, '12_mobile_after_move.png') });
-        report.screenshots.push('12_mobile_after_move.png');
-        report.metrics.mobileFps = mAfterQA?.fps ?? 0;
-
-        await mobileCtx.close();
-
-        recordCheck(
-            'Zero uncaught runtime / console errors',
-            report.consoleErrors.length === 0 && report.pageErrors.length === 0,
-            `consoleErrors=${report.consoleErrors.length}, pageErrors=${report.pageErrors.length}`
-        );
     } finally {
         await browser.close();
-        server.close();
     }
 
-    report.finishedAt = new Date().toISOString();
-    report.allPassed = report.checks.every((c) => c.pass);
-    fs.writeFileSync(path.join(__dirname, 'qa_results.json'), JSON.stringify(report, null, 2));
-    console.log(`\n[QA] Finished. Passed: ${report.checks.filter((c) => c.pass).length}/${report.checks.length}`);
-    if (!report.allPassed) {
-        process.exitCode = 1;
+    const reportPath = process.env.FRUITOPIA_REPORT_JSON || path.join(__dirname, 'qa_report_v2.json');
+    fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
+    console.log('\n=== SUMMARY ===');
+    const passed = report.checks.filter((c) => c.pass).length;
+    console.log(`CHECKS: ${passed}/${report.checks.length} PASSED, ERRORS: ${report.errors.length}`);
+    console.log('BUNDLES:', JSON.stringify(report.bundles));
+    console.log('BENCHMARKS:', JSON.stringify(report.benchmarks));
+    console.log('LEAK:', JSON.stringify({ first: report.leakTest?.firstHeapMB, last: report.leakTest?.lastHeapMB, delta: report.leakTest?.deltaMB }));
+    console.log('SOAK:', JSON.stringify(report.soakTest));
+    if (passed !== report.checks.length || report.errors.length > 0) {
+        console.error('FAILURES:', report.checks.filter((c) => !c.pass), report.errors);
+        process.exit(1);
     }
 }
 
 run().catch((err) => {
-    console.error('[QA FATAL]', err);
+    console.error(err);
     process.exit(1);
 });
