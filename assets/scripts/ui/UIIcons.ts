@@ -74,13 +74,21 @@ export class UIIcons {
         g.fill();
 
         if (!muted) {
-            g.strokeColor = new Color(255, 255, 255, 235);
+            g.strokeColor = new Color(255, 255, 255, 240);
             g.lineWidth = Math.max(1.8, r * 0.18);
             g.lineCap = Graphics.LineCap.ROUND;
-            g.arc(cx + r * 0.16, cy, r * 0.44, -0.78, 0.78, false);
-            g.stroke();
-            g.arc(cx + r * 0.16, cy, r * 0.78, -0.82, 0.82, false);
-            g.stroke();
+            // Draw crisp right-facing sound waves using polyline points (avoids arc winding variance)
+            for (const waveR of [r * 0.44, r * 0.78]) {
+                const steps = 8;
+                for (let s = 0; s <= steps; s++) {
+                    const ang = -0.78 + (1.56 * s) / steps;
+                    const px = cx + r * 0.14 + Math.cos(ang) * waveR;
+                    const py = cy + Math.sin(ang) * waveR;
+                    if (s === 0) g.moveTo(px, py);
+                    else g.lineTo(px, py);
+                }
+                g.stroke();
+            }
         } else {
             g.strokeColor = new Color(255, 114, 118, 255);
             g.lineWidth = Math.max(2.4, r * 0.24);

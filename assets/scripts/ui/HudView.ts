@@ -9,6 +9,7 @@ import {
     Texture2D,
     UITransform,
     Vec3,
+    Widget,
 } from 'cc';
 import { IGameConfig } from '../config/GameConfig';
 import {
@@ -20,7 +21,9 @@ import {
 } from '../core/GameSimulation';
 import { JoystickVisualState } from '../input/InputController';
 import { CameraFollowController } from '../rendering/CameraFollowController';
+import { ResponsiveLayout } from './ResponsiveLayout';
 import { UIBuilder } from './UIBuilder';
+import { UIIcons } from './UIIcons';
 
 interface LeaderboardRow {
     root: Node;
@@ -43,8 +46,9 @@ interface NameTagEntry {
 }
 
 interface MilestoneNodeRef {
+    node: Node;
     bg: Graphics;
-    lbl: Label;
+    iconG: Graphics;
     reached: boolean;
 }
 
@@ -52,50 +56,62 @@ const TAG_PLAYER_COLOR = new Color(255, 244, 130, 255);
 const TAG_BOT_COLOR = new Color(255, 255, 255, 255);
 const WHITE_COLOR = new Color(255, 255, 255, 255);
 const GOLD_COLOR = new Color(255, 232, 92, 255);
-const TAG_CULL_HALF_X = 28;
-const TAG_CULL_NORTH_Z = -26;
-const TAG_CULL_SOUTH_Z = 16;
-
-const BAR_TRACK_W = 286;
-const BAR_TRACK_H = 18;
+const BAR_TRACK_H = 20;
 
 /**
- * Paper.io 2-inspired In-Game HUD (zero per-frame Graphics tessellation!):
- * - Top-Center: Wide Territory Milestone Progress Bar with live %, BEST marker & 15%/35%/60%/Crown rewards
- * - Top-Left: Compact Kill counter pill + dynamic Wall-Boost / Active-Orb status badge
- * - Top-Right: Top-3 color-coded rank pills + auto-pinned 4th Player Rank pill when outside Top 3
- * - Bottom-Left: Shaped Island Minimap matching the exact arena silhouette + live player dot
- * - Bottom-Right: Circular Power-Up Orb Skill Trigger button
+ * Paper.io 2-inspired In-Game HUD (ResponsiveLayout-driven, zero overlaps):
+ * - Top: Pause button, Kill counter pill, Victory-scaled Milestone Progress Bar with vector reward icons, Leaderboard
+ * - Dynamic Status Pill (Shield / Turbo / Wall Boost +X% / Slowed) — properly cleared on match start
+ * - Bottom-Left: Shaped Island Minimap + live player dot
+ * - Bottom-Right: Circular Power-Up Orb Skill Button with crisp vector symbols
  */
 export class HudView {
     public readonly root: Node;
 
     private readonly _canvasTransform: UITransform;
     private _config: IGameConfig;
+    private _barTrackW: number = 236;
+    private _lbRowW: number = 156;
+    private _minimapSize: number = 96;
 
     // Top milestone bar
+    private readonly _topBarHolder: Node;
+    private readonly _topBarWidget: Widget;
+    private readonly _trackNode: Node;
+    private readonly _fillNode: Node;
     private readonly _topBarFill: Graphics;
     private readonly _topPercentLabel: Label;
     private readonly _bestMarkerNode: Node;
+    private readonly _goalNode: Node;
     private readonly _milestoneNodes: MilestoneNodeRef[] = [];
 
-    // Top-left kills & active boost/orb pill
+    // Pause, Kills & Status Pill
+    private readonly _pauseBtnNode: Node;
+    private readonly _pauseBtnWidget: Widget;
+    private readonly _killPillNode: Node;
+    private readonly _killPillWidget: Widget;
     private readonly _killsLabel: Label;
     private readonly _statusPillNode: Node;
+    private readonly _statusPillWidget: Widget;
     private readonly _statusPillBg: Graphics;
     private readonly _statusPillLabel: Label;
 
-    // Top-right leaderboard (Top 3 + pinned player rank row)
+    // Leaderboard
+    private readonly _lbHolder: Node;
+    private readonly _lbWidget: Widget;
     private readonly _lbRows: LeaderboardRow[] = [];
 
-    // Bottom-left shaped minimap
+    // Minimap
+    private readonly _mapFrame: Node;
+    private readonly _mapWidget: Widget;
+    private readonly _mapSpriteNode: Node;
     private readonly _minimapDot: Node;
-    private readonly _minimapSize: number = 96;
 
-    // Bottom-right Orb skill trigger button
+    // Orb skill button
     private readonly _orbBtnNode: Node;
+    private readonly _orbWidget: Widget;
     private readonly _orbBtnBg: Graphics;
-    private readonly _orbBtnLabel: Label;
+    private readonly _orbIconG: Graphics;
     private readonly _orbSubLabel: Label;
 
     // Dynamic overlays
@@ -103,8 +119,11 @@ export class HudView {
     private readonly _joystickBase: Node;
     private readonly _joystickKnob: Node;
     private readonly _toastNode: Node;
+    private readonly _toastWidget: Widget;
     private readonly _toastLabel: Label;
     private readonly _hintNode: Node;
+    private readonly _hintWidget: Widget;
+    private readonly _hintLabel: Label;
     private readonly _nameTagRoot: Node;
     private readonly _nameTags: Map<number, NameTagEntry> = new Map();
     private readonly _seenTagIds: Set<number> = new Set();
@@ -135,7 +154,7 @@ export class HudView {
         minimapTexture: Texture2D,
         callbacks: {
             onActivateOrb: () => void;
-            onOpenSettings?: () => void;
+            onPause?: () => void;
         }
     ) {
         this._canvasTransform = canvasNode.getComponent(UITransform)!;
@@ -148,7 +167,7 @@ export class HudView {
         this._nameTagRoot = UIBuilder.createUINode('NameTagsLayer', this.root);
         UIBuilder.stretchFull(this._nameTagRoot);
 
-        // Layer 1: Pre-drawn movable Virtual Joystick (ZERO per-frame Graphics.clear!)
+        // Layer 1: Pre-drawn movable Virtual Joystick
         this._joystickRoot = UIBuilder.createUINode('VirtualJoystick', this.root);
         UIBuilder.stretchFull(this._joystickRoot);
 
@@ -169,38 +188,52 @@ export class HudView {
         this._joystickRoot.active = false;
 
         // ============================================================
-        // TOP-CENTER: Paper.io 2 Milestone Progress Bar + BEST Marker
+        // PAUSE BUTTON (44x44 safe touch target, top-left)
         // ============================================================
-        const topBarHolder = UIBuilder.createUINode('TopProgressHolder', this.root, BAR_TRACK_W + 24, 52);
-        UIBuilder.alignWidget(topBarHolder, { top: 14, horizontalCenter: 0 });
-
-        const trackNode = UIBuilder.createUINode('TopBarTrack', topBarHolder, BAR_TRACK_W, BAR_TRACK_H);
-        trackNode.setPosition(0, 2, 0);
-        UIBuilder.drawRoundedPanel(trackNode, {
-            width: BAR_TRACK_W,
-            height: BAR_TRACK_H,
-            radius: 9,
-            fillColor: new Color(36, 52, 118, 225),
-            strokeColor: new Color(255, 255, 255, 210),
-            strokeWidth: 2,
+        this._pauseBtnNode = UIBuilder.createUINode('PauseButton', this.root, 44, 44);
+        this._pauseBtnWidget = UIBuilder.alignWidget(this._pauseBtnNode, { top: 12, left: 12 });
+        UIBuilder.drawRoundedPanel(this._pauseBtnNode, {
+            width: 40,
+            height: 40,
+            radius: 20,
+            fillColor: new Color(28, 52, 98, 228),
+            strokeColor: new Color(255, 255, 255, 220),
+            strokeWidth: 2.5,
+            shadowColor: new Color(12, 24, 52, 130),
+            shadowOffsetY: -3,
         });
+        const pauseIconG = UIBuilder.createUINode('PauseIcon', this._pauseBtnNode, 24, 24).addComponent(Graphics);
+        UIIcons.drawPause(pauseIconG, 0, 0, 8.5);
+        const pauseBtnComp = this._pauseBtnNode.addComponent(Button);
+        pauseBtnComp.transition = Button.Transition.SCALE;
+        pauseBtnComp.zoomScale = 0.92;
+        pauseBtnComp.duration = 0.08;
+        this._pauseBtnNode.on(Button.EventType.CLICK, () => callbacks.onPause?.());
 
-        const fillNode = UIBuilder.createUINode('TopBarFill', topBarHolder, BAR_TRACK_W, BAR_TRACK_H);
-        fillNode.setPosition(-BAR_TRACK_W * 0.5, 2, 0);
-        this._topBarFill = fillNode.addComponent(Graphics);
+        // ============================================================
+        // TOP-CENTER: Victory-Scaled Milestone Progress Bar
+        // ============================================================
+        this._topBarHolder = UIBuilder.createUINode('TopProgressHolder', this.root, this._barTrackW + 24, 52);
+        this._topBarWidget = UIBuilder.alignWidget(this._topBarHolder, { top: 16, horizontalCenter: 0 });
 
-        this._topPercentLabel = UIBuilder.createLabel('TopPctLbl', topBarHolder, '0.0%', 12, WHITE_COLOR, {
+        this._trackNode = UIBuilder.createUINode('TopBarTrack', this._topBarHolder, this._barTrackW, BAR_TRACK_H);
+        this._trackNode.setPosition(0, 2, 0);
+
+        this._fillNode = UIBuilder.createUINode('TopBarFill', this._topBarHolder, this._barTrackW, BAR_TRACK_H);
+        this._fillNode.setPosition(-this._barTrackW * 0.5, 2, 0);
+        this._topBarFill = this._fillNode.addComponent(Graphics);
+
+        this._topPercentLabel = UIBuilder.createLabel('TopPctLbl', this._topBarHolder, '0.0%', 12, WHITE_COLOR, {
             bold: true,
-            outlineColor: new Color(16, 26, 58, 230),
+            outlineColor: new Color(16, 26, 58, 235),
             outlineWidth: 2,
             horizontalAlign: Label.HorizontalAlign.LEFT,
-            width: 66,
+            width: 58,
+            height: 20,
         });
-        this._topPercentLabel.node.setPosition(-BAR_TRACK_W * 0.5 + 40, 2, 0);
 
-        // BEST yellow triangle indicator underneath track
-        this._bestMarkerNode = UIBuilder.createUINode('BestMarker', topBarHolder, 44, 18);
-        this._bestMarkerNode.setPosition(-BAR_TRACK_W * 0.5, -14, 0);
+        // BEST yellow dot & label underneath track
+        this._bestMarkerNode = UIBuilder.createUINode('BestMarker', this._topBarHolder, 44, 18);
         const bmG = this._bestMarkerNode.addComponent(Graphics);
         bmG.fillColor = new Color(255, 224, 52, 255);
         bmG.circle(0, 6, 3.5);
@@ -210,119 +243,116 @@ export class HudView {
             outlineColor: new Color(18, 28, 56, 230),
             outlineWidth: 2,
             width: 40,
+            height: 14,
         }).node.setPosition(0, -3, 0);
         this._bestMarkerNode.active = false;
 
-        // 3 Milestone reward pins along the top bar (15%, 35%, 60%)
-        const msIcons = ['+', 'G', 'B'];
+        // 3 Milestone reward pins along top bar (positioned cleanly ABOVE the track so never overlapping % text)
         for (let i = 0; i < MATCH_MILESTONES.length; i++) {
-            const m = MATCH_MILESTONES[i];
-            const mx = -BAR_TRACK_W * 0.5 + (m.threshold / 100) * BAR_TRACK_W;
-            const pinNode = UIBuilder.createUINode(`Milestone_${i}`, topBarHolder, 22, 22);
-            pinNode.setPosition(mx, 16, 0);
+            const pinNode = UIBuilder.createUINode(`Milestone_${i}`, this._topBarHolder, 22, 22);
             const bg = pinNode.addComponent(Graphics);
-            const lbl = UIBuilder.createLabel('Icon', pinNode, msIcons[i], 10, WHITE_COLOR, {
-                bold: true,
-                width: 20,
-            });
-            this._milestoneNodes.push({ bg, lbl, reached: false });
+            const iconG = UIBuilder.createUINode('MsIcon', pinNode, 18, 18).addComponent(Graphics);
+            this._milestoneNodes.push({ node: pinNode, bg, iconG, reached: false });
         }
 
-        // Right-end Crown Star Goal marker (100%)
-        const goalNode = UIBuilder.createUINode('GoalCrownPin', topBarHolder, 24, 24);
-        goalNode.setPosition(BAR_TRACK_W * 0.5 + 4, 2, 0);
-        const goalG = goalNode.addComponent(Graphics);
+        // Right-end Crown Goal marker
+        this._goalNode = UIBuilder.createUINode('GoalCrownPin', this._topBarHolder, 24, 24);
+        const goalG = this._goalNode.addComponent(Graphics);
         goalG.fillColor = new Color(255, 206, 42, 255);
         goalG.strokeColor = WHITE_COLOR;
         goalG.lineWidth = 2;
-        goalG.circle(0, 0, 11);
+        goalG.circle(0, 0, 11.5);
         goalG.fill();
         goalG.stroke();
-        UIBuilder.createLabel('GoalStar', goalNode, 'W', 11, new Color(128, 56, 0, 255), {
-            bold: true,
-            width: 20,
-        });
+        const crownIcon = UIBuilder.createUINode('GoalCrownIcon', this._goalNode, 18, 18).addComponent(Graphics);
+        UIIcons.drawCrown(crownIcon, 0, -0.5, 6.5, new Color(148, 72, 4, 255));
 
         // ============================================================
-        // TOP-LEFT: Compact Kill Counter Pill + Wall-Boost / Orb Badge
+        // KILL COUNTER PILL (with vector crossed-blades icon)
         // ============================================================
-        const killPill = UIBuilder.createUINode('KillPill', this.root, 88, 30);
-        UIBuilder.drawRoundedPanel(killPill, {
-            width: 88,
-            height: 30,
+        this._killPillNode = UIBuilder.createUINode('KillPill', this.root, 72, 32);
+        UIBuilder.drawRoundedPanel(this._killPillNode, {
+            width: 72,
+            height: 32,
             radius: 15,
-            fillColor: new Color(255, 255, 255, 232),
-            strokeColor: new Color(36, 72, 148, 220),
+            fillColor: new Color(255, 255, 255, 236),
+            strokeColor: new Color(36, 72, 148, 225),
             strokeWidth: 2,
         });
-        UIBuilder.alignWidget(killPill, { top: 68, left: 14 });
+        this._killPillWidget = UIBuilder.alignWidget(this._killPillNode, { top: 16, left: 66 });
 
-        const skullDot = UIBuilder.createUINode('SkullBadge', killPill, 20, 20);
-        skullDot.setPosition(-27, 0, 0);
-        const skG = skullDot.addComponent(Graphics);
-        skG.fillColor = new Color(242, 62, 102, 255);
-        skG.circle(0, 0, 9);
-        skG.fill();
-        UIBuilder.createLabel('X', skullDot, 'X', 11, WHITE_COLOR, { bold: true, width: 16 });
+        const killIconBadge = UIBuilder.createUINode('KillIconBadge', this._killPillNode, 22, 22);
+        killIconBadge.setPosition(-20, 0, 0);
+        const kbG = killIconBadge.addComponent(Graphics);
+        kbG.fillColor = new Color(242, 62, 102, 255);
+        kbG.circle(0, 0, 10);
+        kbG.fill();
+        UIIcons.drawSlashKill(kbG, 0, 0, 5.2);
 
-        this._killsLabel = UIBuilder.createLabel('KillsVal', killPill, '0', 16, new Color(28, 46, 92, 255), {
+        this._killsLabel = UIBuilder.createLabel('KillsVal', this._killPillNode, '0', 16, new Color(28, 46, 92, 255), {
             bold: true,
             horizontalAlign: Label.HorizontalAlign.CENTER,
-            width: 48,
+            width: 36,
+            height: 24,
         });
-        this._killsLabel.node.setPosition(11, 0, 0);
+        this._killsLabel.node.setPosition(12, 0, 0);
 
-        // Dynamic Wall-Boost / Active Orb Pill
-        this._statusPillNode = UIBuilder.createUINode('StatusPill', this.root, 126, 26);
+        // ============================================================
+        // DYNAMIC WALL-BOOST / ACTIVE ORB STATUS PILL
+        // ============================================================
+        this._statusPillNode = UIBuilder.createUINode('StatusPill', this.root, 146, 26);
         this._statusPillBg = this._statusPillNode.addComponent(Graphics);
-        UIBuilder.alignWidget(this._statusPillNode, { top: 104, left: 14 });
+        this._statusPillWidget = UIBuilder.alignWidget(this._statusPillNode, { top: 64, left: 12 });
         this._statusPillLabel = UIBuilder.createLabel('StatusTxt', this._statusPillNode, '', 11, WHITE_COLOR, {
             bold: true,
-            outlineColor: new Color(16, 28, 56, 220),
+            outlineColor: new Color(16, 28, 56, 225),
             outlineWidth: 2,
-            width: 118,
+            width: 136,
+            height: 20,
+            overflow: Label.Overflow.SHRINK,
         });
         this._statusPillNode.active = false;
 
         // ============================================================
-        // TOP-RIGHT: Paper.io 2 Top-3 + Auto-Pinned Player Rank Row
+        // LEADERBOARD (Top 3 + Auto-Pinned Player Rank Row)
         // ============================================================
-        const lbHolder = UIBuilder.createUINode('LeaderboardHolder', this.root, 148, 124);
-        UIBuilder.alignWidget(lbHolder, { top: 66, right: 10 });
+        this._lbHolder = UIBuilder.createUINode('LeaderboardHolder', this.root, this._lbRowW, 118);
+        this._lbWidget = UIBuilder.alignWidget(this._lbHolder, { top: 14, right: 14 });
 
         for (let i = 0; i < 4; i++) {
-            const rowNode = UIBuilder.createUINode(`LbRow_${i}`, lbHolder, 144, 26);
-            const yPos = i < 3 ? 44 - i * 28 : -46;
+            const rowNode = UIBuilder.createUINode(`LbRow_${i}`, this._lbHolder, this._lbRowW, 25);
+            const yPos = i < 3 ? 42 - i * 27 : -44;
             rowNode.setPosition(0, yPos, 0);
             const bg = rowNode.addComponent(Graphics);
 
-            const rankLabel = UIBuilder.createLabel('Rank', rowNode, `${i + 1}`, 12, GOLD_COLOR, {
+            const rankLabel = UIBuilder.createLabel('Rank', rowNode, `${i + 1}`, 11, GOLD_COLOR, {
                 bold: true,
                 outlineColor: new Color(16, 28, 56, 240),
                 outlineWidth: 2,
                 horizontalAlign: Label.HorizontalAlign.CENTER,
                 width: 24,
+                height: 20,
             });
-            rankLabel.node.setPosition(-56, 0, 0);
 
             const nameLabel = UIBuilder.createLabel('Name', rowNode, '', 11, WHITE_COLOR, {
                 bold: true,
                 outlineColor: new Color(16, 28, 56, 210),
                 outlineWidth: 2,
                 horizontalAlign: Label.HorizontalAlign.LEFT,
-                width: 64,
-                overflow: Label.Overflow.CLAMP,
+                width: 72,
+                height: 20,
+                overflow: Label.Overflow.SHRINK,
             });
-            nameLabel.node.setPosition(-10, 0, 0);
 
-            const pctLabel = UIBuilder.createLabel('Pct', rowNode, '', 12, WHITE_COLOR, {
+            const pctLabel = UIBuilder.createLabel('Pct', rowNode, '', 11, WHITE_COLOR, {
                 bold: true,
                 outlineColor: new Color(16, 28, 56, 220),
                 outlineWidth: 2,
                 horizontalAlign: Label.HorizontalAlign.RIGHT,
-                width: 48,
+                width: 44,
+                height: 20,
+                overflow: Label.Overflow.SHRINK,
             });
-            pctLabel.node.setPosition(44, 0, 0);
 
             rowNode.active = false;
             this._lbRows.push({
@@ -341,30 +371,30 @@ export class HudView {
         }
 
         // ============================================================
-        // BOTTOM-LEFT: Shaped Arena Minimap (matching Paper.io 2!)
+        // BOTTOM-LEFT: Shaped Arena Minimap
         // ============================================================
-        const mapFrame = UIBuilder.createUINode(
+        this._mapFrame = UIBuilder.createUINode(
             'MinimapFrame',
             this.root,
             this._minimapSize + 10,
             this._minimapSize + 10
         );
-        UIBuilder.alignWidget(mapFrame, { bottom: 20, left: 16 });
+        this._mapWidget = UIBuilder.alignWidget(this._mapFrame, { bottom: 16, left: 14 });
 
-        const mapSpriteNode = UIBuilder.createUINode(
+        this._mapSpriteNode = UIBuilder.createUINode(
             'MinimapSprite',
-            mapFrame,
+            this._mapFrame,
             this._minimapSize,
             this._minimapSize
         );
-        const sprite = mapSpriteNode.addComponent(Sprite);
+        const sprite = this._mapSpriteNode.addComponent(Sprite);
         const sf = new SpriteFrame();
         sf.packable = false;
         sf.texture = minimapTexture;
         sprite.spriteFrame = sf;
         sprite.sizeMode = Sprite.SizeMode.CUSTOM;
 
-        this._minimapDot = UIBuilder.createUINode('PlayerDot', mapFrame, 10, 10);
+        this._minimapDot = UIBuilder.createUINode('PlayerDot', this._mapFrame, 10, 10);
         const dotG = this._minimapDot.addComponent(Graphics);
         dotG.fillColor = WHITE_COLOR;
         dotG.strokeColor = new Color(18, 32, 64, 255);
@@ -374,25 +404,25 @@ export class HudView {
         dotG.stroke();
 
         // ============================================================
-        // BOTTOM-RIGHT: Paper.io 2 Active Power-Up Orb Skill Button
+        // BOTTOM-RIGHT: Active Power-Up Orb Skill Button (vector icon)
         // ============================================================
         this._orbBtnNode = UIBuilder.createUINode('OrbSkillButton', this.root, 68, 68);
         this._orbBtnBg = this._orbBtnNode.addComponent(Graphics);
-        UIBuilder.alignWidget(this._orbBtnNode, { bottom: 24, right: 18 });
+        this._orbWidget = UIBuilder.alignWidget(this._orbBtnNode, { bottom: 22, right: 16 });
 
-        this._orbBtnLabel = UIBuilder.createLabel('OrbIcon', this._orbBtnNode, 'ORB', 14, WHITE_COLOR, {
-            bold: true,
-            outlineColor: new Color(16, 28, 56, 220),
-            outlineWidth: 2,
-            width: 60,
-        });
-        this._orbBtnLabel.node.setPosition(0, 5, 0);
+        const orbIconNode = UIBuilder.createUINode('OrbVectorIcon', this._orbBtnNode, 34, 34);
+        orbIconNode.setPosition(0, 7, 0);
+        this._orbIconG = orbIconNode.addComponent(Graphics);
 
-        this._orbSubLabel = UIBuilder.createLabel('OrbHint', this._orbBtnNode, 'EMPTY', 9, new Color(220, 236, 255, 220), {
+        this._orbSubLabel = UIBuilder.createLabel('OrbHint', this._orbBtnNode, 'EMPTY', 9, new Color(230, 242, 255, 235), {
             bold: true,
+            outlineColor: new Color(14, 24, 52, 220),
+            outlineWidth: 1.5,
             width: 58,
+            height: 16,
+            overflow: Label.Overflow.SHRINK,
         });
-        this._orbSubLabel.node.setPosition(0, -13, 0);
+        this._orbSubLabel.node.setPosition(0, -16, 0);
 
         const orbBtn = this._orbBtnNode.addComponent(Button);
         orbBtn.transition = Button.Transition.SCALE;
@@ -402,50 +432,164 @@ export class HudView {
         this._redrawOrbButton(null);
 
         // Center-Top Transient Toast
-        this._toastNode = UIBuilder.createUINode('EventToast', this.root, 246, 36);
+        this._toastNode = UIBuilder.createUINode('EventToast', this.root, 260, 36);
         this._toastNode.addComponent(Graphics);
-        UIBuilder.alignWidget(this._toastNode, { top: 68, horizontalCenter: 0 });
-        this._toastLabel = UIBuilder.createLabel('ToastLabel', this._toastNode, '', 14, WHITE_COLOR, {
+        this._toastWidget = UIBuilder.alignWidget(this._toastNode, { top: 100, horizontalCenter: 0 });
+        this._toastLabel = UIBuilder.createLabel('ToastLabel', this._toastNode, '', 13, WHITE_COLOR, {
             bold: true,
-            outlineColor: new Color(16, 24, 38, 220),
+            outlineColor: new Color(16, 24, 38, 225),
             outlineWidth: 2,
-            width: 230,
+            width: 242,
+            height: 24,
+            overflow: Label.Overflow.SHRINK,
         });
         this._toastNode.active = false;
 
         // Bottom-Center Dismissible Onboarding Hint
-        this._hintNode = UIBuilder.createUINode('ControlHint', this.root, 278, 32);
-        UIBuilder.drawRoundedPanel(this._hintNode, {
-            width: 278,
-            height: 32,
-            radius: 16,
-            fillColor: new Color(20, 36, 68, 195),
-            strokeColor: new Color(255, 255, 255, 110),
-            strokeWidth: 1.5,
-        });
-        UIBuilder.createLabel(
+        this._hintNode = UIBuilder.createUINode('ControlHint', this.root, 290, 32);
+        this._hintWidget = UIBuilder.alignWidget(this._hintNode, { bottom: 22, horizontalCenter: 0 });
+        this._hintLabel = UIBuilder.createLabel(
             'HintText',
             this._hintNode,
             'Drag or WASD • Hug Wall for Turbo Boost!',
             11,
             new Color(240, 248, 255, 255),
-            { bold: true, width: 264 }
+            { bold: true, width: 274, height: 22, overflow: Label.Overflow.SHRINK }
         );
-        UIBuilder.alignWidget(this._hintNode, { bottom: 22, horizontalCenter: 0 });
 
+        this.refreshLayout();
         this.root.active = false;
     }
 
     public applyConfig(config: IGameConfig): void {
         this._config = config;
+        this._relayoutProgressBar();
+    }
+
+    public refreshLayout(): void {
+        const m = ResponsiveLayout.getMetrics(this._canvasTransform);
+        const h = m.hud;
+
+        // Pause button
+        this._pauseBtnWidget.top = h.pauseTop;
+        this._pauseBtnWidget.left = h.pauseLeft;
+
+        // Kill pill (right on Portrait Row 1, next to Pause on Landscape)
+        if (h.killAnchorRight) {
+            this._killPillWidget.isAlignLeft = false;
+            this._killPillWidget.isAlignRight = true;
+            this._killPillWidget.right = h.killRight;
+        } else {
+            this._killPillWidget.isAlignRight = false;
+            this._killPillWidget.isAlignLeft = true;
+            this._killPillWidget.left = h.killLeft;
+        }
+        this._killPillWidget.top = h.killTop;
+
+        // Progress bar
+        this._barTrackW = Math.round(h.progressW);
+        this._topBarWidget.top = h.progressTop;
+        this._topBarWidget.horizontalCenter = h.killAnchorRight ? -10 : 0;
+        this._relayoutProgressBar();
+
+        // Status pill (left on Portrait Row 2, centered under bar on Landscape)
+        this._statusPillWidget.top = h.statusPillTop;
+        if (h.statusPillCentered) {
+            this._statusPillWidget.isAlignLeft = false;
+            this._statusPillWidget.isAlignHorizontalCenter = true;
+            this._statusPillWidget.horizontalCenter = 0;
+        } else {
+            this._statusPillWidget.isAlignHorizontalCenter = false;
+            this._statusPillWidget.isAlignLeft = true;
+            this._statusPillWidget.left = h.statusPillLeft;
+        }
+
+        // Leaderboard
+        this._lbRowW = Math.round(h.leaderboardW);
+        this._lbHolder.getComponent(UITransform)!.setContentSize(this._lbRowW, 118);
+        this._lbWidget.top = h.leaderboardTop;
+        this._lbWidget.right = h.leaderboardRight;
+        const halfLb = this._lbRowW * 0.5;
+        const nameW = Math.max(54, this._lbRowW - 76);
+        for (let i = 0; i < this._lbRows.length; i++) {
+            const row = this._lbRows[i];
+            row.root.getComponent(UITransform)!.setContentSize(this._lbRowW, 25);
+            row.rankLabel.node.setPosition(-halfLb + 14, 0, 0);
+            row.nameLabel.node.getComponent(UITransform)!.setContentSize(nameW, 20);
+            row.nameLabel.node.setPosition(-halfLb + 28 + nameW * 0.5, 0, 0);
+            row.pctLabel.node.setPosition(halfLb - 24, 0, 0);
+            row.lastHexCss = ''; // Force redraw with new width
+        }
+
+        // Toast
+        this._toastWidget.top = h.toastTop;
+
+        // Minimap
+        this._minimapSize = h.minimapSize;
+        this._mapFrame.getComponent(UITransform)!.setContentSize(this._minimapSize + 10, this._minimapSize + 10);
+        this._mapSpriteNode.getComponent(UITransform)!.setContentSize(this._minimapSize, this._minimapSize);
+        this._mapWidget.left = h.minimapLeft;
+        this._mapWidget.bottom = h.minimapBottom;
+
+        // Orb button
+        this._orbWidget.right = h.orbRight;
+        this._orbWidget.bottom = h.orbBottom;
+
+        // Control Hint
+        const hintW = Math.round(h.hintW);
+        this._hintNode.getComponent(UITransform)!.setContentSize(hintW, 32);
+        this._hintLabel.node.getComponent(UITransform)!.setContentSize(hintW - 18, 22);
+        this._hintWidget.bottom = h.hintBottom;
+        UIBuilder.drawRoundedPanel(this._hintNode, {
+            width: hintW,
+            height: 32,
+            radius: 15,
+            fillColor: new Color(20, 36, 68, 200),
+            strokeColor: new Color(255, 255, 255, 115),
+            strokeWidth: 1.5,
+        });
+    }
+
+    private _relayoutProgressBar(): void {
+        const w = this._barTrackW;
+        const victoryPct = Math.max(1, this._config.VICTORY_PERCENT || 100);
+        this._topBarHolder.getComponent(UITransform)!.setContentSize(w + 26, 52);
+        this._trackNode.getComponent(UITransform)!.setContentSize(w, BAR_TRACK_H);
+        UIBuilder.drawRoundedPanel(this._trackNode, {
+            width: w,
+            height: BAR_TRACK_H,
+            radius: 10,
+            fillColor: new Color(36, 52, 118, 228),
+            strokeColor: new Color(255, 255, 255, 215),
+            strokeWidth: 2,
+        });
+
+        this._fillNode.getComponent(UITransform)!.setContentSize(w, BAR_TRACK_H);
+        this._fillNode.setPosition(-w * 0.5, 2, 0);
+
+        // Place % text cleanly inside left edge of bar (never overlapping milestone pins which sit at y=18)
+        this._topPercentLabel.node.setPosition(-w * 0.5 + 36, 2, 0);
+
+        for (let i = 0; i < this._milestoneNodes.length; i++) {
+            const m = MATCH_MILESTONES[i];
+            const frac = Math.max(0.14, Math.min(0.92, m.threshold / victoryPct));
+            const mx = -w * 0.5 + frac * w;
+            this._milestoneNodes[i].node.setPosition(mx, 18, 0);
+        }
+
+        this._goalNode.setPosition(w * 0.5 + 4, 2, 0);
+        this._lastBarWidth = -1;
+        this.setBestPercent(this._bestPercentRef);
     }
 
     public setBestPercent(bestPct: number): void {
         this._bestPercentRef = Math.max(0, Math.min(100, bestPct));
+        const victoryPct = Math.max(1, this._config.VICTORY_PERCENT || 100);
         if (this._bestPercentRef > 0.5) {
             this._bestMarkerNode.active = true;
-            const bx = -BAR_TRACK_W * 0.5 + (this._bestPercentRef / 100) * BAR_TRACK_W;
-            this._bestMarkerNode.setPosition(bx, -14, 0);
+            const frac = Math.min(1, this._bestPercentRef / victoryPct);
+            const bx = -this._barTrackW * 0.5 + frac * this._barTrackW;
+            this._bestMarkerNode.setPosition(bx, -15, 0);
         } else {
             this._bestMarkerNode.active = false;
         }
@@ -454,16 +598,19 @@ export class HudView {
     public setVisible(visible: boolean): void {
         this.root.active = visible;
         if (visible) {
+            this.refreshLayout();
             this._hintTimer = 4.6;
             this._hintNode.active = true;
             this._toastTimer = 0;
             this._toastNode.active = false;
+            // CRITICAL FIX: Explicitly hide StatusPill so previous match's WALL BOOST pill never stays stuck!
+            this._statusPillNode.active = false;
+            this._lastStatusKey = '';
             this._lastBarWidth = -1;
             this._lastBarThemeId = '';
             this._lastStateVersion = -1;
             this._lastPercentText = '';
             this._lastKills = -1;
-            this._lastStatusKey = '';
             this._lastOrbKey = '';
             this._lastMilestoneMask = -1;
             this._joystickRoot.active = false;
@@ -477,9 +624,9 @@ export class HudView {
         this._toastNode.active = true;
         this._toastLabel.string = text;
         UIBuilder.drawRoundedPanel(this._toastNode, {
-            width: 248,
+            width: 260,
             height: 36,
-            radius: 18,
+            radius: 17,
             fillColor: accentColor,
             strokeColor: new Color(255, 255, 255, 235),
             strokeWidth: 2.5,
@@ -498,6 +645,7 @@ export class HudView {
 
         const player = sim.player;
         const stateChanged = sim.stateVersion !== this._lastStateVersion;
+        const victoryPct = Math.max(1, this._config.VICTORY_PERCENT || 100);
 
         if (stateChanged) {
             this._lastStateVersion = sim.stateVersion;
@@ -513,7 +661,8 @@ export class HudView {
                     this._killsLabel.string = `${player.kills}`;
                 }
 
-                const targetBarW = Math.max(12, Math.min(BAR_TRACK_W, (pct / 100) * BAR_TRACK_W));
+                const fillFrac = Math.min(1, pct / victoryPct);
+                const targetBarW = Math.max(12, Math.min(this._barTrackW, fillFrac * this._barTrackW));
                 const themeId = player.territoryTheme.id;
                 if (Math.abs(targetBarW - this._lastBarWidth) > 0.5 || this._lastBarThemeId !== themeId) {
                     this._lastBarWidth = targetBarW;
@@ -523,7 +672,7 @@ export class HudView {
                     this._tmpColor.set(tc.r, tc.g, tc.b, 255);
                     this._topBarFill.fillColor = this._tmpColor;
                     const fw = Math.max(8, targetBarW - 4);
-                    this._topBarFill.roundRect(2, -7, fw, 14, Math.min(7, fw * 0.5));
+                    UIBuilder.drawSafeRoundedPath(this._topBarFill, 2, -7.5, fw, 15, 7);
                     this._topBarFill.fill();
                 }
 
@@ -539,7 +688,6 @@ export class HudView {
             this._updateLeaderboard(top3, playerRank);
         }
 
-        // Update Wall Boost / Active Orb status pill & minimap dot
         if (player) {
             this._updateStatusPill(player);
             if (player.alive) {
@@ -583,13 +731,25 @@ export class HudView {
                 : i === 0
                   ? new Color(255, 198, 36, 255)
                   : i === 1
-                    ? new Color(224, 68, 236, 255)
+                    ? new Color(36, 178, 246, 255)
                     : new Color(255, 138, 38, 255);
             g.strokeColor = WHITE_COLOR;
             g.lineWidth = 1.8;
             g.circle(0, 0, 9.5);
             g.fill();
             g.stroke();
+
+            const ig = nodeRef.iconG;
+            ig.clear();
+            if (reached) {
+                UIIcons.drawCheck(ig, 0, 0, 5.2, WHITE_COLOR);
+            } else if (i === 0) {
+                UIIcons.drawCoin(ig, 0, 0, 5.2);
+            } else if (i === 1) {
+                UIIcons.drawGem(ig, 0, 0, 5.0);
+            } else {
+                UIIcons.drawChest(ig, 0, 0, 4.8);
+            }
         }
     }
 
@@ -603,19 +763,28 @@ export class HudView {
         if (p.shieldTimer > 0) {
             key = `shield_${Math.ceil(p.shieldTimer)}`;
             text = `SHIELD ${Math.ceil(p.shieldTimer)}s`;
-            r = 28; g = 196; b = 248;
+            r = 28;
+            g = 196;
+            b = 248;
         } else if (p.speedOrbTimer > 0) {
             key = `speed_${Math.ceil(p.speedOrbTimer)}`;
             text = `TURBO ${Math.ceil(p.speedOrbTimer)}s`;
-            r = 255; g = 148; b = 18;
+            r = 255;
+            g = 148;
+            b = 18;
         } else if (p.wallBoosting) {
-            key = 'wall';
-            text = 'WALL BOOST +32%';
-            r = 22; g = 192; b = 236;
+            const boostPct = Math.max(1, Math.round((this._config.WALL_BOOST_MULTIPLIER - 1) * 100));
+            key = `wall_${boostPct}`;
+            text = `WALL BOOST +${boostPct}%`;
+            r = 22;
+            g = 186;
+            b = 236;
         } else if (p.freezeTimer > 0) {
             key = `freeze_${Math.ceil(p.freezeTimer)}`;
             text = `SLOWED ${Math.ceil(p.freezeTimer)}s`;
-            r = 136; g = 92; b = 246;
+            r = 136;
+            g = 92;
+            b = 246;
         }
 
         if (key === this._lastStatusKey) return;
@@ -628,11 +797,11 @@ export class HudView {
         this._statusPillNode.active = true;
         this._statusPillLabel.string = text;
         this._statusPillBg.clear();
-        this._tmpColor.set(r, g, b, 235);
+        this._tmpColor.set(r, g, b, 238);
         this._statusPillBg.fillColor = this._tmpColor;
         this._statusPillBg.strokeColor = WHITE_COLOR;
         this._statusPillBg.lineWidth = 2;
-        this._statusPillBg.roundRect(-63, -13, 126, 26, 13);
+        UIBuilder.drawSafeRoundedPath(this._statusPillBg, -73, -13, 146, 26, 12);
         this._statusPillBg.fill();
         this._statusPillBg.stroke();
     }
@@ -644,15 +813,23 @@ export class HudView {
 
         const g = this._orbBtnBg;
         g.clear();
+        this._orbIconG.clear();
+
         if (!orb) {
-            g.fillColor = new Color(36, 52, 92, 130);
-            g.strokeColor = new Color(255, 255, 255, 95);
+            g.fillColor = new Color(36, 52, 92, 138);
+            g.strokeColor = new Color(255, 255, 255, 105);
             g.lineWidth = 2.5;
             g.circle(0, 0, 31);
             g.fill();
             g.stroke();
-            this._orbBtnLabel.string = 'ORB';
-            this._orbSubLabel.string = 'EMPTY';
+
+            // Subtle hollow orb ring glyph
+            this._orbIconG.strokeColor = new Color(220, 236, 255, 140);
+            this._orbIconG.lineWidth = 2.2;
+            this._orbIconG.circle(0, 0, 9);
+            this._orbIconG.stroke();
+
+            this._orbSubLabel.string = 'NO ORB';
             return;
         }
 
@@ -672,8 +849,8 @@ export class HudView {
         g.fill();
         g.stroke();
 
-        this._orbBtnLabel.string = orb === 'speed' ? 'TURBO' : orb === 'shield' ? 'SHIELD' : 'FREEZE';
-        this._orbSubLabel.string = 'TAP!';
+        UIIcons.drawOrbSymbol(this._orbIconG, 0, 0, 12.5, orb);
+        this._orbSubLabel.string = orb === 'speed' ? 'TURBO' : orb === 'shield' ? 'SHIELD' : 'FREEZE';
     }
 
     private _updateLeaderboard(top3: readonly LeaderboardEntry[], playerRank: LeaderboardEntry | null): void {
@@ -684,6 +861,7 @@ export class HudView {
             playerRank && playerRank.rank > 3 ? playerRank : null,
         ];
 
+        const halfW = this._lbRowW * 0.5;
         for (let i = 0; i < 4; i++) {
             const row = this._lbRows[i];
             const e = rowsToShow[i];
@@ -707,7 +885,7 @@ export class HudView {
                 row.bg.fillColor = this._tmpColor;
                 row.bg.strokeColor = e.isPlayer ? GOLD_COLOR : WHITE_COLOR;
                 row.bg.lineWidth = e.isPlayer ? 2.5 : 1.5;
-                row.bg.roundRect(-72, -12, 144, 24, 11);
+                UIBuilder.drawSafeRoundedPath(row.bg, -halfW, -12, this._lbRowW, 24, 10.5);
                 row.bg.fill();
                 row.bg.stroke();
             }
@@ -764,10 +942,19 @@ export class HudView {
         const a = renderAlpha < 0 ? 0 : renderAlpha > 1 ? 1 : renderAlpha;
         const seen = this._seenTagIds;
         seen.clear();
-        const halfW = this._canvasTransform.width * 0.52;
-        const halfH = this._canvasTransform.height * 0.52;
+        const halfW = this._canvasTransform.width * 0.5;
+        const halfH = this._canvasTransform.height * 0.5;
+        const clampX = Math.max(40, halfW - 52);
+        const clampY = Math.max(40, halfH - 36);
         const camX = cameraCtrl.targetX;
         const camZ = cameraCtrl.targetZ;
+
+        // Support dynamic cull bounds once Phase 5 adds them on CameraFollowController
+        const dynBounds = (cameraCtrl as unknown as { cullBounds?: { halfX: number; northZ: number; southZ: number } })
+            .cullBounds;
+        const cullHalfX = dynBounds ? dynBounds.halfX : 34;
+        const cullNorthZ = dynBounds ? dynBounds.northZ : -30;
+        const cullSouthZ = dynBounds ? dynBounds.southZ : 18;
 
         for (let i = 0; i < contestants.length; i++) {
             const c = contestants[i];
@@ -777,9 +964,11 @@ export class HudView {
             if (!entry) {
                 const lbl = UIBuilder.createLabel(`Tag_${c.id}`, this._nameTagRoot, c.name, 13, TAG_BOT_COLOR, {
                     bold: true,
-                    outlineColor: new Color(20, 28, 44, 220),
+                    outlineColor: new Color(20, 28, 44, 225),
                     outlineWidth: 2.5,
-                    width: 130,
+                    width: 120,
+                    height: 22,
+                    overflow: Label.Overflow.SHRINK,
                 });
                 entry = { label: lbl, lastText: c.name, lastIsPlayer: null };
                 this._nameTags.set(c.id, entry);
@@ -796,49 +985,52 @@ export class HudView {
             if (c.isBot) {
                 const dx = rx - camX;
                 const dz = rz - camZ;
-                if (Math.abs(dx) > TAG_CULL_HALF_X || dz < TAG_CULL_NORTH_Z || dz > TAG_CULL_SOUTH_Z) {
+                if (Math.abs(dx) > cullHalfX || dz < cullNorthZ || dz > cullSouthZ) {
                     if (entry.label.node.active) entry.label.node.active = false;
                     continue;
                 }
             }
 
-            this._tmpWorldPos.set(rx, 2.06, rz);
+            this._tmpWorldPos.set(rx, 2.3, rz);
             cameraCtrl.camera.convertToUINode(this._tmpWorldPos, this._nameTagRoot, this._tmpScreenPos);
+            const inView =
+                this._tmpScreenPos.z <= 1 &&
+                Math.abs(this._tmpScreenPos.x) <= halfW + 16 &&
+                Math.abs(this._tmpScreenPos.y) <= halfH + 16;
 
-            const onScreen =
-                Math.abs(this._tmpScreenPos.x) < halfW &&
-                Math.abs(this._tmpScreenPos.y) < halfH &&
-                this._tmpScreenPos.z >= 0;
+            if (!inView) {
+                if (entry.label.node.active) entry.label.node.active = false;
+                continue;
+            }
 
-            if (entry.label.node.active !== onScreen) {
-                entry.label.node.active = onScreen;
+            if (!entry.label.node.active) entry.label.node.active = true;
+            const text = c.id === leaderId ? `#1 ${c.name}` : c.name;
+            if (entry.lastText !== text) {
+                entry.lastText = text;
+                entry.label.string = text;
             }
-            if (onScreen) {
-                entry.label.node.setPosition(this._tmpScreenPos.x, this._tmpScreenPos.y, 0);
-                const text = leaderId === c.id ? `[#1] ${c.name}` : c.name;
-                if (entry.lastText !== text) {
-                    entry.lastText = text;
-                    entry.label.string = text;
-                }
-                const isPlayer = !c.isBot;
-                if (entry.lastIsPlayer !== isPlayer) {
-                    entry.lastIsPlayer = isPlayer;
-                    entry.label.color = isPlayer ? TAG_PLAYER_COLOR : TAG_BOT_COLOR;
-                }
+            if (entry.lastIsPlayer !== c.isPlayer) {
+                entry.lastIsPlayer = c.isPlayer;
+                entry.label.color = c.isPlayer ? TAG_PLAYER_COLOR : TAG_BOT_COLOR;
             }
+
+            const tx = Math.max(-clampX, Math.min(clampX, this._tmpScreenPos.x));
+            const ty = Math.max(-clampY, Math.min(clampY, this._tmpScreenPos.y));
+            entry.label.node.setPosition(tx, ty, 0);
         }
 
-        this._nameTags.forEach((entry, id) => {
-            if (!seen.has(id) && entry.label.node.active) {
-                entry.label.node.active = false;
+        for (const [id, entry] of this._nameTags) {
+            if (!seen.has(id)) {
+                if (entry.label.node.isValid) entry.label.node.destroy();
+                this._nameTags.delete(id);
             }
-        });
+        }
     }
 
     public clearNameTags(): void {
-        this._nameTags.forEach((entry) => {
+        for (const entry of this._nameTags.values()) {
             if (entry.label.node.isValid) entry.label.node.destroy();
-        });
+        }
         this._nameTags.clear();
     }
 

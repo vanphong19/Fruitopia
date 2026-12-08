@@ -1,11 +1,13 @@
-import { Button, Color, Graphics, Label, Node } from 'cc';
+import { Button, Color, Graphics, Label, Node, UITransform } from 'cc';
 import {
     ControlStyle,
     GraphicsQuality,
     PlayerProgressStore,
     PlayerSettings,
 } from '../data/PlayerProgressStore';
+import { ResponsiveLayout } from './ResponsiveLayout';
 import { UIBuilder } from './UIBuilder';
+import { UIIcons } from './UIIcons';
 
 export interface SettingsModalCallbacks {
     onSettingsChanged: (settings: Readonly<PlayerSettings>) => void;
@@ -26,21 +28,18 @@ const SLATE_OFF = new Color(156, 168, 188, 255);
 const SLATE_LIP = new Color(110, 122, 142, 255);
 const BLUE_FILL = new Color(42, 146, 252, 255);
 const BLUE_LIP = new Color(22, 94, 186, 255);
-const AMBER_FILL = new Color(246, 166, 28, 255);
-const AMBER_LIP = new Color(188, 114, 10, 255);
+const AMBER_FILL = new Color(230, 142, 14, 255);
+const AMBER_LIP = new Color(172, 98, 6, 255);
 
 /**
  * Paper.io 2-inspired bright blue/white Settings Modal:
- * - Sound FX toggle
- * - Tropical BGM toggle
- * - Joystick Style toggle (Floating / Fixed)
- * - Haptics toggle
- * - Graphics Quality cycle (High 1024 / Balanced 768 / Lite 512)
- * - Safe 2-tap Reset Progress button
+ * - Cleanly left-aligned rows, circular vector Close button, BlockInputEvents scrim & ResponsiveLayout scaling
  */
 export class SettingsModalView {
     public readonly root: Node;
 
+    private readonly _canvasTransform: UITransform;
+    private readonly _card: Node;
     private readonly _store: PlayerProgressStore;
     private readonly _callbacks: SettingsModalCallbacks;
     private readonly _sfxRow: ToggleRowRef;
@@ -53,25 +52,22 @@ export class SettingsModalView {
 
     private _confirmResetArmed: boolean = false;
 
+    private static readonly CARD_W = 368;
+    private static readonly CARD_H = 496;
+
     constructor(canvasNode: Node, store: PlayerProgressStore, callbacks: SettingsModalCallbacks) {
+        this._canvasTransform = canvasNode.getComponent(UITransform)!;
         this._store = store;
         this._callbacks = callbacks;
 
         this.root = UIBuilder.createUINode('SettingsModalRoot', canvasNode);
         UIBuilder.stretchFull(this.root);
+        UIBuilder.attachModalBlocker(this.root, new Color(12, 26, 52, 174), callbacks.onClose);
 
-        const veil = UIBuilder.createUINode('SettingsVeil', this.root, 2400, 2400);
-        const vg = veil.addComponent(Graphics);
-        vg.fillColor = new Color(12, 26, 52, 165);
-        vg.rect(-1200, -1200, 2400, 2400);
-        vg.fill();
-        veil.addComponent(Button);
-        veil.on(Button.EventType.CLICK, callbacks.onClose);
-
-        const cardW = 366;
-        const cardH = 492;
-        const card = UIBuilder.createUINode('SettingsCard', this.root, cardW, cardH);
-        UIBuilder.drawRoundedPanel(card, {
+        const cardW = SettingsModalView.CARD_W;
+        const cardH = SettingsModalView.CARD_H;
+        this._card = UIBuilder.createUINode('SettingsCard', this.root, cardW, cardH);
+        UIBuilder.drawRoundedPanel(this._card, {
             width: cardW,
             height: cardH,
             radius: 28,
@@ -81,10 +77,10 @@ export class SettingsModalView {
             shadowColor: new Color(10, 24, 52, 115),
             shadowOffsetY: -10,
         });
-        card.addComponent(Button);
+        this._card.addComponent(Button);
 
         // Header
-        const header = UIBuilder.createUINode('SettingsHeader', card, cardW - 14, 54);
+        const header = UIBuilder.createUINode('SettingsHeader', this._card, cardW - 14, 54);
         header.setPosition(0, cardH * 0.5 - 34, 0);
         UIBuilder.drawRoundedPanel(header, {
             width: cardW - 14,
@@ -96,41 +92,48 @@ export class SettingsModalView {
             bold: true,
             outlineColor: new Color(18, 62, 136, 230),
             outlineWidth: 2.5,
+            horizontalAlign: Label.HorizontalAlign.LEFT,
             width: 220,
-        }).node.setPosition(-12, 0, 0);
+            height: 28,
+        }).node.setPosition(-48, 0, 0);
 
-        const closeBtn = UIBuilder.createPillButton(header, {
-            name: 'CloseSettingsBtn',
-            label: 'X',
-            width: 36,
-            height: 36,
-            radius: 18,
+        const closeBtn = UIBuilder.createUINode('CloseSettingsBtn', header, 44, 44);
+        closeBtn.setPosition(142, 0, 0);
+        UIBuilder.drawRoundedPanel(closeBtn, {
+            width: 38,
+            height: 38,
+            radius: 19,
             fillColor: new Color(242, 72, 98, 255),
-            bottomLipColor: new Color(176, 32, 58, 255),
-            fontSize: 16,
-            onClick: callbacks.onClose,
+            strokeColor: WHITE,
+            strokeWidth: 2.5,
+            shadowColor: new Color(176, 32, 58, 255),
+            shadowOffsetY: -3,
         });
-        closeBtn.node.setPosition(142, 1, 0);
+        UIIcons.drawCloseX(UIBuilder.createUINode('CloseX', closeBtn, 22, 22).addComponent(Graphics), 0, 0, 8.5);
+        const closeComp = closeBtn.addComponent(Button);
+        closeComp.transition = Button.Transition.SCALE;
+        closeComp.zoomScale = 0.92;
+        closeBtn.on(Button.EventType.CLICK, callbacks.onClose);
 
-        // 5 Toggle Rows
-        this._sfxRow = this._createRow(card, 148, 'SOUND FX', 'Juicy arena audio effects', () => {
+        // 5 Cleanly Left-Aligned Toggle Rows
+        this._sfxRow = this._createRow(this._card, 148, 'SOUND FX', 'Juicy arena audio effects', () => {
             this._store.updateSettings({ sfx: !this._store.settings.sfx });
             this._emitAndRefresh();
         });
-        this._bgmRow = this._createRow(card, 90, 'TROPICAL BGM', 'Soft background synth loop', () => {
+        this._bgmRow = this._createRow(this._card, 90, 'TROPICAL BGM', 'Soft looping tropical music', () => {
             this._store.updateSettings({ bgm: !this._store.settings.bgm });
             this._emitAndRefresh();
         });
-        this._ctrlRow = this._createRow(card, 32, 'JOYSTICK', 'Touch steering anchor mode', () => {
+        this._ctrlRow = this._createRow(this._card, 32, 'JOYSTICK', 'Touch steering anchor mode', () => {
             const next: ControlStyle = this._store.settings.controlStyle === 'floating' ? 'fixed' : 'floating';
             this._store.updateSettings({ controlStyle: next });
             this._emitAndRefresh();
         });
-        this._hapticsRow = this._createRow(card, -26, 'HAPTICS', 'Mobile vibration feedback', () => {
+        this._hapticsRow = this._createRow(this._card, -26, 'HAPTICS', 'Mobile vibration feedback', () => {
             this._store.updateSettings({ haptics: !this._store.settings.haptics });
             this._emitAndRefresh();
         });
-        this._qualityRow = this._createRow(card, -84, 'GRAPHICS', 'Texture crispness & VFX', () => {
+        this._qualityRow = this._createRow(this._card, -84, 'GRAPHICS', 'Texture crispness & VFX', () => {
             const cur = this._store.settings.quality;
             const next: GraphicsQuality = cur === 'high' ? 'balanced' : cur === 'balanced' ? 'lite' : 'high';
             this._store.updateSettings({ quality: next });
@@ -138,12 +141,12 @@ export class SettingsModalView {
         });
 
         // Reset Progress Button (2-tap safe confirm)
-        const resetBtn = UIBuilder.createPillButton(card, {
+        const resetBtn = UIBuilder.createPillButton(this._card, {
             name: 'ResetProgressBtn',
             label: 'RESET PROGRESS',
-            width: 220,
-            height: 40,
-            radius: 14,
+            width: 236,
+            height: 44,
+            radius: 15,
             fillColor: new Color(236, 84, 102, 255),
             bottomLipColor: new Color(172, 36, 56, 255),
             fontSize: 13,
@@ -158,20 +161,23 @@ export class SettingsModalView {
                 this.refresh();
             },
         });
-        resetBtn.node.setPosition(0, -156, 0);
+        resetBtn.node.setPosition(0, -158, 0);
         this._resetBtnNode = resetBtn.node;
         this._resetBtnLabel = resetBtn.label;
 
-        UIBuilder.createLabel('VersionFooter', card, 'Fruitopia v2.0  •  60Hz Smooth Engine', 11, new Color(122, 138, 166, 255), {
+        UIBuilder.createLabel('VersionFooter', this._card, 'Fruitopia v2.0  •  60Hz Smooth Engine', 11, new Color(122, 138, 166, 255), {
             bold: true,
             width: 310,
-        }).node.setPosition(0, -214, 0);
+            height: 18,
+        }).node.setPosition(0, -216, 0);
 
+        this.refreshLayout();
         this.root.active = false;
     }
 
     public open(): void {
         this._confirmResetArmed = false;
+        this.refreshLayout();
         this.root.active = true;
         this.refresh();
     }
@@ -183,6 +189,12 @@ export class SettingsModalView {
 
     public get isOpen(): boolean {
         return this.root.active;
+    }
+
+    public refreshLayout(): void {
+        const m = ResponsiveLayout.getMetrics(this._canvasTransform);
+        const s = ResponsiveLayout.getModalScale(m, SettingsModalView.CARD_W, SettingsModalView.CARD_H);
+        this._card.setScale(s, s, 1);
     }
 
     public refresh(): void {
@@ -216,11 +228,11 @@ export class SettingsModalView {
     }
 
     private _createRow(parent: Node, y: number, title: string, desc: string, onClick: () => void): ToggleRowRef {
-        const row = UIBuilder.createUINode(`SettingRow_${title}`, parent, 326, 48);
+        const row = UIBuilder.createUINode(`SettingRow_${title}`, parent, 330, 50);
         row.setPosition(0, y, 0);
         UIBuilder.drawRoundedPanel(row, {
-            width: 326,
-            height: 48,
+            width: 330,
+            height: 50,
             radius: 14,
             fillColor: WHITE,
             strokeColor: new Color(212, 224, 240, 255),
@@ -230,27 +242,28 @@ export class SettingsModalView {
         UIBuilder.createLabel('RowTitle', row, title, 13, DARK_NAVY, {
             bold: true,
             horizontalAlign: Label.HorizontalAlign.LEFT,
-            width: 184,
-        }).node.setPosition(-58, 8, 0);
+            width: 186,
+            height: 20,
+        }).node.setPosition(-58, 9, 0);
 
-        UIBuilder.createLabel('RowDesc', row, desc, 9, new Color(116, 132, 158, 255), {
+        UIBuilder.createLabel('RowDesc', row, desc, 10, new Color(116, 132, 158, 255), {
             horizontalAlign: Label.HorizontalAlign.LEFT,
             width: 190,
-        }).node.setPosition(-55, -10, 0);
+            height: 18,
+        }).node.setPosition(-56, -10, 0);
 
         const btn = UIBuilder.createPillButton(row, {
             name: `Toggle_${title}`,
             label: 'ON',
             width: 98,
-            height: 34,
+            height: 36,
             radius: 12,
             fillColor: GREEN_ON,
             bottomLipColor: GREEN_LIP,
             fontSize: 12,
             onClick,
         });
-        btn.node.setPosition(102, 2, 0);
-        btn.label.overflow = Label.Overflow.SHRINK;
+        btn.node.setPosition(104, 1, 0);
         return { btnNode: btn.node, btnLabel: btn.label };
     }
 
@@ -258,7 +271,7 @@ export class SettingsModalView {
         row.btnLabel.string = text;
         UIBuilder.drawRoundedPanel(row.btnNode, {
             width: 98,
-            height: 34,
+            height: 36,
             radius: 12,
             fillColor: fill,
             strokeColor: new Color(255, 255, 255, 220),
@@ -271,9 +284,9 @@ export class SettingsModalView {
     private _refreshResetButton(): void {
         this._resetBtnLabel.string = this._confirmResetArmed ? 'TAP AGAIN TO CONFIRM!' : 'RESET PROGRESS';
         UIBuilder.drawRoundedPanel(this._resetBtnNode, {
-            width: 220,
-            height: 40,
-            radius: 14,
+            width: 236,
+            height: 44,
+            radius: 15,
             fillColor: this._confirmResetArmed ? new Color(216, 36, 56, 255) : new Color(236, 84, 102, 255),
             strokeColor: WHITE,
             strokeWidth: 2,
