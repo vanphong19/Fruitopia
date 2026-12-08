@@ -1,6 +1,7 @@
 import {
     EventKeyboard,
     EventTouch,
+    Game,
     Input,
     KeyCode,
     Layers,
@@ -9,6 +10,7 @@ import {
     Vec2,
     Vec3,
     Widget,
+    game,
     input,
     view,
 } from 'cc';
@@ -24,8 +26,9 @@ export interface JoystickVisualState {
 
 /**
  * Unified Desktop + Mobile input controller for Fruitopia 2.0:
- * - Desktop: WASD / Arrow keys (smooth 8-way steering) + Mouse drag joystick + Space/Shift Orb skill trigger
- * - Mobile: Supports both Floating Joystick and Fixed Joystick (configurable in Settings)
+ * - Desktop: WASD / Arrow keys (smooth 8-way steering), Mouse drag joystick, Space/Shift Orb skill, Esc/P Pause
+ * - Mobile: Floating Joystick and Fixed Joystick (configurable in Settings), safe touchId === 0 handling
+ * - Automatically clears stuck keys/touches on window blur, visibilitychange, App Hide, or TOUCH_CANCEL
  * - Safe mobile haptics helper (`vibrate`) respecting Settings toggle
  */
 export class InputController {
@@ -48,8 +51,13 @@ export class InputController {
     private _enabledForGameplay: boolean = false;
     private _controlStyle: ControlStyle = 'floating';
     private _hapticsEnabled: boolean = true;
+    private _customFixedY: number | null = null;
     private _onQuickStart: (() => void) | null = null;
     private _onActivateOrb: (() => void) | null = null;
+    private _onTogglePause: (() => void) | null = null;
+
+    private readonly _boundWindowBlur: (() => void) | null = null;
+    private readonly _boundVisibilityChange: (() => void) | null = null;
 
     private static readonly DEADZONE_PX = 10;
     private static readonly KNOB_MAX_RADIUS = 54;
@@ -77,10 +85,24 @@ export class InputController {
         this.touchLayer.on(Node.EventType.TOUCH_START, this._onTouchStart, this);
         this.touchLayer.on(Node.EventType.TOUCH_MOVE, this._onTouchMove, this);
         this.touchLayer.on(Node.EventType.TOUCH_END, this._onTouchEnd, this);
-        this.touchLayer.on(Node.EventType.TOUCH_CANCEL, this._onTouchEnd, this);
+        this.touchLayer.on(Node.EventType.TOUCH_CANCEL, this._onTouchCancel, this);
 
         input.on(Input.EventType.KEY_DOWN, this._onKeyDown, this);
         input.on(Input.EventType.KEY_UP, this._onKeyUp, this);
+        game.on(Game.EVENT_HIDE, this.clearTransientInput, this);
+
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            this._boundWindowBlur = () => this.clearTransientInput();
+            window.addEventListener('blur', this._boundWindowBlur);
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            this._boundVisibilityChange = () => {
+                if (document.hidden) {
+                    this.clearTransientInput();
+                }
+            };
+            document.addEventListener('visibilitychange', this._boundVisibilityChange);
+        }
     }
 
     public setQuickStartHandler(cb: () => void): void {
@@ -91,11 +113,15 @@ export class InputController {
         this._onActivateOrb = cb;
     }
 
+    public setPauseToggleHandler(cb: () => void): void {
+        this._onTogglePause = cb;
+    }
+
     public setControlStyle(style: ControlStyle): void {
         this._controlStyle = style;
         if (this._enabledForGameplay && style === 'fixed') {
             this._positionFixedJoystick();
-        } else if (!this._activeTouchId) {
+        } else if (this._activeTouchId === null) {
             this.joystick.active = false;
         }
     }
@@ -118,6 +144,7 @@ export class InputController {
     public setGameplayEnabled(enabled: boolean): void {
         this._enabledForGameplay = enabled;
         if (!enabled) {
+            this._pressedKeys.clear();
             this._activeTouchId = null;
             this._dragAngle = null;
             this.joystick.active = false;
@@ -128,12 +155,32 @@ export class InputController {
 
     public resetMatchInput(): void {
         this.hasReceivedGameplayInput = false;
+        this.clearTransientInput();
+    }
+
+    /**
+     * Clears any stuck keyboard keys or active touch drag (used on blur, app hide, pause, touch cancel).
+     */
+    public clearTransientInput(): void {
+        this._pressedKeys.clear();
         this._activeTouchId = null;
         this._dragAngle = null;
         if (this._controlStyle === 'fixed' && this._enabledForGameplay) {
             this._positionFixedJoystick();
         } else {
             this.joystick.active = false;
+        }
+    }
+
+    /**
+     * Re-anchors Fixed Joystick cleanly after screen resize or orientation change.
+     */
+    public refreshLayout(fixedJoystickY?: number): void {
+        if (typeof fixedJoystickY === 'number' && Number.isFinite(fixedJoystickY)) {
+            this._customFixedY = fixedJoystickY;
+        }
+        if (this._controlStyle === 'fixed' && this._enabledForGameplay && this._activeTouchId === null) {
+            this._positionFixedJoystick();
         }
     }
 
@@ -162,16 +209,27 @@ export class InputController {
     private _positionFixedJoystick(): void {
         const vis = view.getVisibleSize();
         const ch = vis?.height || this._canvasTransform.height || 640;
+        const targetY = this._customFixedY !== null ? this._customFixedY : -ch * 0.3;
         this.joystick.active = true;
         this.joystick.originX = 0;
-        this.joystick.originY = -ch * 0.3;
+        this.joystick.originY = targetY;
         this.joystick.knobX = 0;
-        this.joystick.knobY = -ch * 0.3;
+        this.joystick.knobY = targetY;
     }
 
     private _onKeyDown(evt: EventKeyboard): void {
+        const wasDown = this._pressedKeys.has(evt.keyCode);
         this._pressedKeys.add(evt.keyCode);
+
+        if (!wasDown && (evt.keyCode === KeyCode.ESCAPE || evt.keyCode === KeyCode.KEY_P)) {
+            if (this._onTogglePause) {
+                this._onTogglePause();
+            }
+            return;
+        }
+
         if (
+            !wasDown &&
             this._enabledForGameplay &&
             (evt.keyCode === KeyCode.SPACE || evt.keyCode === KeyCode.SHIFT_LEFT || evt.keyCode === KeyCode.SHIFT_RIGHT)
         ) {
@@ -179,6 +237,7 @@ export class InputController {
             return;
         }
         if (
+            !wasDown &&
             !this._enabledForGameplay &&
             (evt.keyCode === KeyCode.ENTER || evt.keyCode === KeyCode.SPACE) &&
             this._onQuickStart
@@ -251,6 +310,16 @@ export class InputController {
 
     private _onTouchEnd(evt: EventTouch): void {
         if (this._activeTouchId !== evt.getID()) return;
+        this._releaseActiveTouch();
+    }
+
+    private _onTouchCancel(evt: EventTouch): void {
+        if (this._activeTouchId === null || this._activeTouchId === evt.getID()) {
+            this._releaseActiveTouch();
+        }
+    }
+
+    private _releaseActiveTouch(): void {
         this._activeTouchId = null;
         this._dragAngle = null;
         if (this._controlStyle === 'fixed' && this._enabledForGameplay) {
@@ -263,11 +332,24 @@ export class InputController {
     public destroy(): void {
         input.off(Input.EventType.KEY_DOWN, this._onKeyDown, this);
         input.off(Input.EventType.KEY_UP, this._onKeyUp, this);
+        game.off(Game.EVENT_HIDE, this.clearTransientInput, this);
+
+        if (this._boundWindowBlur && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('blur', this._boundWindowBlur);
+        }
+        if (
+            this._boundVisibilityChange &&
+            typeof document !== 'undefined' &&
+            typeof document.removeEventListener === 'function'
+        ) {
+            document.removeEventListener('visibilitychange', this._boundVisibilityChange);
+        }
+
         if (this.touchLayer.isValid) {
             this.touchLayer.off(Node.EventType.TOUCH_START, this._onTouchStart, this);
             this.touchLayer.off(Node.EventType.TOUCH_MOVE, this._onTouchMove, this);
             this.touchLayer.off(Node.EventType.TOUCH_END, this._onTouchEnd, this);
-            this.touchLayer.off(Node.EventType.TOUCH_CANCEL, this._onTouchEnd, this);
+            this.touchLayer.off(Node.EventType.TOUCH_CANCEL, this._onTouchCancel, this);
             this.touchLayer.destroy();
         }
     }

@@ -185,7 +185,7 @@ export class GameBootstrap extends Component {
         this._selectedFruitId = this._store.selectedFruitId;
         this._activeConfig = this._buildCurrentConfig(false);
 
-        this._sound = new SoundSynth();
+        this._sound = new SoundSynth(this.node);
         this._sound.setSfxEnabled(this._store.settings.sfx);
         this._sound.setBgmEnabled(this._store.settings.bgm);
 
@@ -1093,6 +1093,9 @@ export class GameBootstrap extends Component {
         }
         if (this._splash && !this._splash.isFinished) {
             this._splash.refreshLayout();
+        }
+        if (this._inputCtrl) {
+            this._inputCtrl.refreshLayout();
         }
     }
 
