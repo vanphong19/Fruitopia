@@ -3,6 +3,7 @@ import { IGameConfig } from '../config/GameConfig';
 import { ContestantState, Vec2XZ } from '../core/GameSimulation';
 
 interface TrailSlot {
+    themeId: string;
     outerNode: Node;
     outerMr: MeshRenderer;
     outerMat: Material;
@@ -43,6 +44,11 @@ export class TrailRenderer {
             if (!slot) {
                 slot = this._createSlot(c);
                 this._slots.set(c.id, slot);
+            } else if (slot.themeId !== c.theme.id) {
+                slot.themeId = c.theme.id;
+                const tc = c.theme.trailColor;
+                slot.outerMat.setProperty('mainColor', new Color(tc.r, tc.g, tc.b, 215));
+                slot.lastPointCount = 0;
             }
 
             if (!c.alive || !c.outside || c.trailPoints.length < 1) {
@@ -115,6 +121,7 @@ export class TrailRenderer {
         this.root.addChild(glossNode);
 
         return {
+            themeId: c.theme.id,
             outerNode,
             outerMr,
             outerMat,

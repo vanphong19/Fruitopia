@@ -18,27 +18,37 @@ import {
     view,
 } from 'cc';
 import { SoundSynth } from './audio/SoundSynth';
+import {
+    RANDOM_FRUIT_ID,
+    buildFruitCatalog,
+    normalizeFruitId,
+    resolveFruitNameFromAsset,
+} from './config/FruitCatalog';
 import { GameConfig } from './config/GameConfig';
 import { GameSimulation } from './core/GameSimulation';
 import { InputController } from './input/InputController';
 import { ArenaEnvironment } from './rendering/ArenaEnvironment';
 import { CameraFollowController } from './rendering/CameraFollowController';
 import { FruitCharacterView } from './rendering/FruitCharacterView';
+import { FruitPreviewStage } from './rendering/FruitPreviewStage';
 import { TerritoryRenderer } from './rendering/TerritoryRenderer';
 import { TrailRenderer } from './rendering/TrailRenderer';
 import { VfxManager } from './rendering/VfxManager';
 import { HudView } from './ui/HudView';
 import { MenuScreensView } from './ui/MenuScreensView';
 
-const { ccclass, property } = _decorator;
+const { ccclass } = _decorator;
 
 const BEST_SCORE_STORAGE_KEY = 'fruit_io_best_percent_v1';
 
 export interface FruitIOQATelemetry {
     ready: boolean;
     modelsLoaded: number;
+    loadedModelIds: string[];
     phase: string;
     selectedFruit: string;
+    activePlayerFruit: string | null;
+    activeBotFruits: string[];
     fps: number;
     player: {
         alive: boolean;
@@ -59,29 +69,25 @@ export interface FruitIOQATelemetry {
         restartMatch: () => void;
         backToMenu: () => void;
         selectFruit: (fruitId: string) => void;
+        cycleFruit: (delta: number) => string;
         forceSelfEliminate: () => void;
     };
 }
 
 /**
  * Main entry component for Fruit.io.
- * Automatically bootstraps the 3D camera, lighting, arena, territory renderer, trails,
- * optimized GLB fruit characters, VFX pool, audio synth, input controller, and UI screens.
+ * Automatically discovers and loads all GLB fruit prefabs in assets/resources/models/
+ * and wires the 3D camera, arena, territory renderer, trails, characters, VFX, audio, input, and UI.
  */
 @ccclass('GameBootstrap')
 export class GameBootstrap extends Component {
-    @property(Prefab)
-    public orangePrefab: Prefab | null = null;
-
-    @property(Prefab)
-    public strawberryPrefab: Prefab | null = null;
-
     private _sim!: GameSimulation;
     private _worldRoot!: Node;
     private _arenaEnv!: ArenaEnvironment;
     private _territoryRenderer!: TerritoryRenderer;
     private _trailRenderer!: TrailRenderer;
     private _characterView!: FruitCharacterView;
+    private _previewStage!: FruitPreviewStage;
     private _cameraCtrl!: CameraFollowController;
     private _vfx!: VfxManager;
     private _sound!: SoundSynth;
@@ -89,7 +95,7 @@ export class GameBootstrap extends Component {
     private _hud!: HudView;
     private _menus!: MenuScreensView;
 
-    private _selectedFruitId: string = 'strawberry';
+    private _selectedFruitId: string = RANDOM_FRUIT_ID;
     private _bestPercent: number = 0;
     private _ready: boolean = false;
     private _fpsSmooth: number = 60;
@@ -112,25 +118,15 @@ export class GameBootstrap extends Component {
         const mainCam = this._ensureMain3DCamera(scene);
         const canvasNode = this._ensureUICanvas(scene);
 
-        // 2. Build 3D World & Renderers
-        this._cameraCtrl = new CameraFollowController(mainCam.node, mainCam, GameConfig);
-        this._arenaEnv = new ArenaEnvironment(this._worldRoot, GameConfig);
-        this._territoryRenderer = new TerritoryRenderer(this._worldRoot, GameConfig);
-        this._trailRenderer = new TrailRenderer(this._worldRoot, GameConfig);
-        this._characterView = new FruitCharacterView(this._worldRoot);
-        this._vfx = new VfxManager(this._worldRoot);
-
-        // 3. Build Input & Fruit-Themed UI
+        // 2. Build Input & Fruit-Themed Menu UI (2D / unlit — no builtin-standard dependency)
         this._inputCtrl = new InputController(canvasNode);
         this._inputCtrl.setQuickStartHandler(() => {
-            if (this._sim.phase === 'MENU_ATTRACT' || this._sim.phase === 'GAME_OVER' || this._sim.phase === 'VICTORY') {
+            if (
+                this._ready &&
+                (this._sim.phase === 'MENU_ATTRACT' || this._sim.phase === 'GAME_OVER' || this._sim.phase === 'VICTORY')
+            ) {
                 this._startPlayableMatch();
             }
-        });
-
-        this._hud = new HudView(canvasNode, GameConfig, this._territoryRenderer.minimapTexture, () => {
-            this._sound.unlock();
-            return this._sound.toggleMute();
         });
 
         this._menus = new MenuScreensView(canvasNode, this._selectedFruitId, this._bestPercent, {
@@ -138,49 +134,90 @@ export class GameBootstrap extends Component {
                 this._sound.unlock();
                 this._sound.playClick();
                 this._selectedFruitId = fruitId;
+                if (this._previewStage) {
+                    this._previewStage.setSelectedFruit(fruitId);
+                }
                 this._publishQA();
             },
             onPlay: () => {
+                if (!this._ready) return;
                 this._sound.unlock();
                 this._sound.playClick();
                 this._startPlayableMatch();
             },
             onRestart: () => {
+                if (!this._ready) return;
                 this._sound.unlock();
                 this._sound.playClick();
                 this._startPlayableMatch();
             },
             onBackToMenu: () => {
+                if (!this._ready) return;
                 this._sound.unlock();
                 this._sound.playClick();
                 this._enterMenuAttract();
             },
         });
 
-        // 4. Load optimized GLB fruit prefabs from assets/resources/models/
-        this._loadFruitModels();
+        // 3. Load all GLB fruit prefabs from assets/resources/models/ FIRST so Cocos registers
+        // builtin-standard EffectAsset before constructing 3D lit renderers.
+        this._loadFruitModels(mainCam, canvasNode);
     }
 
-    private _loadFruitModels(): void {
-        if (this.orangePrefab && this.strawberryPrefab) {
-            this._characterView.setPrefabs(this.orangePrefab, this.strawberryPrefab);
-            this._finishStartup();
-            return;
+    private _loadFruitModels(mainCam: Camera, canvasNode: Node): void {
+        const pathByUuid = new Map<string, string>();
+        const dirInfos = resources.getDirWithPath('models', Prefab);
+        for (let i = 0; i < dirInfos.length; i++) {
+            const info = dirInfos[i];
+            if (info && info.uuid && info.path) {
+                pathByUuid.set(info.uuid, info.path);
+            }
         }
 
         resources.loadDir('models', Prefab, (err, prefabs) => {
+            if (!this.isValid || !this._worldRoot || !this._worldRoot.isValid) return;
+
+            const prefabMap = new Map<string, Prefab>();
+            const isOptMap = new Map<string, boolean>();
+
             if (!err && prefabs && prefabs.length > 0) {
                 for (let i = 0; i < prefabs.length; i++) {
                     const p = prefabs[i];
-                    const lname = p.name.toLowerCase();
-                    if (lname.includes('orange')) {
-                        this.orangePrefab = p;
-                    } else if (lname.includes('strawberry')) {
-                        this.strawberryPrefab = p;
+                    const rawName = resolveFruitNameFromAsset(
+                        pathByUuid.get(p.uuid),
+                        p.name,
+                        p.data ? p.data.name : ''
+                    );
+                    const id = normalizeFruitId(rawName);
+                    if (!id || id === RANDOM_FRUIT_ID) continue;
+                    const isOpt = /[-_\s]opt$/i.test(rawName.replace(/\.prefab$/i, ''));
+                    if (!prefabMap.has(id) || (isOpt && !isOptMap.get(id))) {
+                        prefabMap.set(id, p);
+                        isOptMap.set(id, isOpt);
                     }
                 }
             }
-            this._characterView.setPrefabs(this.orangePrefab, this.strawberryPrefab);
+
+            // Build 3D World, Renderers & HUD now that dynamic GLB prefabs & builtin-standard are loaded
+            this._cameraCtrl = new CameraFollowController(mainCam.node, mainCam, GameConfig);
+            this._arenaEnv = new ArenaEnvironment(this._worldRoot, GameConfig);
+            this._territoryRenderer = new TerritoryRenderer(this._worldRoot, GameConfig);
+            this._trailRenderer = new TrailRenderer(this._worldRoot, GameConfig);
+            this._characterView = new FruitCharacterView(this._worldRoot);
+            this._vfx = new VfxManager(this._worldRoot);
+            this._hud = new HudView(canvasNode, GameConfig, this._territoryRenderer.minimapTexture, () => {
+                this._sound.unlock();
+                return this._sound.toggleMute();
+            });
+
+            const catalog = buildFruitCatalog(Array.from(prefabMap.keys()));
+            this._characterView.setPrefabMap(prefabMap);
+            this._previewStage = new FruitPreviewStage(this._worldRoot, this._characterView);
+            this._previewStage.setCatalog(catalog);
+            this._previewStage.setSelectedFruit(this._selectedFruitId);
+            this._menus.setPreviewTexture(this._previewStage.renderTexture);
+            this._sim.setAvailableThemes(catalog);
+            this._menus.setAvailableFruits(catalog, this._selectedFruitId);
             this._finishStartup();
         });
     }
@@ -198,12 +235,19 @@ export class GameBootstrap extends Component {
         this._inputCtrl.setGameplayEnabled(false);
         this._hud.setVisible(false);
         this._menus.showStart(this._bestPercent);
+        if (this._previewStage) {
+            this._previewStage.setSelectedFruit(this._selectedFruitId);
+            this._previewStage.setActive(true);
+        }
         this._cameraCtrl.snapTo(0, 0);
         this._publishQA();
     }
 
     private _startPlayableMatch(): void {
         this._resetVisualPools();
+        if (this._previewStage) {
+            this._previewStage.setActive(false);
+        }
         this._sim.startMatch(this._selectedFruitId, 'You');
         this._territoryRenderer.rebuildIfDirty(this._sim.grid, this._sim.contestants);
         this._inputCtrl.resetMatchInput();
@@ -297,6 +341,9 @@ export class GameBootstrap extends Component {
         this._characterView.sync(this._sim.contestants, this._sim.getLeaderId(), dt);
         this._cameraCtrl.update(this._sim, dt);
         this._vfx.update(dt);
+        if (this._previewStage) {
+            this._previewStage.update(dt);
+        }
 
         // 5. Update HUD overlays
         this._hud.update(
@@ -398,8 +445,11 @@ export class GameBootstrap extends Component {
         const telemetry: FruitIOQATelemetry = {
             ready: this._ready,
             modelsLoaded: this._characterView ? this._characterView.loadedModelCount : 0,
+            loadedModelIds: this._characterView ? this._characterView.loadedModelIds : [],
             phase: this._sim.phase,
             selectedFruit: this._selectedFruitId,
+            activePlayerFruit: p ? p.theme.id : null,
+            activeBotFruits: this._sim.contestants.filter((c) => c.isBot && c.alive).map((c) => c.theme.id),
             fps: Math.round(this._fpsSmooth),
             player: p
                 ? {
@@ -438,7 +488,11 @@ export class GameBootstrap extends Component {
                 selectFruit: (fruitId: string) => {
                     this._selectedFruitId = fruitId;
                     this._menus.highlightSelectedFruit(fruitId);
+                    if (this._previewStage) {
+                        this._previewStage.setSelectedFruit(fruitId);
+                    }
                 },
+                cycleFruit: (delta: number) => this._menus.cycleFruit(delta),
                 forceSelfEliminate: () => {
                     if (this._sim.player && this._sim.player.alive) {
                         this._sim.eliminateContestant(this._sim.player, null, 'Sliced into your own juice trail!');
@@ -466,6 +520,7 @@ export class GameBootstrap extends Component {
         if (this._hud) this._hud.destroy();
         if (this._menus) this._menus.destroy();
         if (this._vfx) this._vfx.destroy();
+        if (this._previewStage) this._previewStage.destroy();
         if (this._characterView) this._characterView.destroy();
         if (this._trailRenderer) this._trailRenderer.destroy();
         if (this._territoryRenderer) this._territoryRenderer.destroy();

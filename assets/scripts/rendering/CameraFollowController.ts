@@ -28,7 +28,7 @@ export class CameraFollowController {
         camera.projection = Camera.ProjectionType.PERSPECTIVE;
         camera.fov = config.CAMERA_FOV;
         camera.near = 0.5;
-        camera.far = 220;
+        camera.far = 360;
         this.cameraNode.setRotationFromEuler(-config.CAMERA_PITCH_DEG, 0, 0);
     }
 

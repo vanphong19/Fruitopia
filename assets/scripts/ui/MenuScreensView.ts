@@ -1,5 +1,5 @@
-import { Color, Graphics, Label, Node } from 'cc';
-import { getFruitThemeById, PLAYABLE_FRUIT_IDS } from '../config/FruitCatalog';
+import { Color, Graphics, Label, Node, RenderTexture, Sprite, SpriteFrame } from 'cc';
+import { FRUIT_THEMES, FruitTheme, RANDOM_FRUIT_ID } from '../config/FruitCatalog';
 import { UIBuilder } from './UIBuilder';
 
 export interface EndScreenStats {
@@ -18,8 +18,24 @@ export interface MenuCallbacks {
     onBackToMenu: () => void;
 }
 
+interface CarouselChoice {
+    readonly id: string;
+    readonly label: string;
+    readonly fillColor: Color;
+    readonly bevelColor: Color;
+    readonly isRandom: boolean;
+}
+
+const RANDOM_CHOICE: CarouselChoice = {
+    id: RANDOM_FRUIT_ID,
+    label: 'RANDOM',
+    fillColor: new Color(108, 92, 231, 255),
+    bevelColor: new Color(70, 54, 178, 255),
+    isRandom: true,
+};
+
 /**
- * Fruit-themed Start Menu and Game Over / Victory screens.
+ * Fruit-themed Start Menu (scalable Carousel + Random selector) and Game Over / Victory screens.
  * Crisp translucent cards floating over the live 3D bot arena.
  */
 export class MenuScreensView {
@@ -27,9 +43,20 @@ export class MenuScreensView {
     public readonly endRoot: Node;
     public readonly playButtonNode: Node;
     public readonly restartButtonNode: Node;
+    public readonly prevFruitButtonNode: Node;
+    public readonly nextFruitButtonNode: Node;
 
+    private readonly _callbacks: MenuCallbacks;
     private readonly _startBestLabel: Label;
-    private readonly _fruitBtnGraphics: Map<string, { node: Node; g: Graphics }> = new Map();
+    private readonly _previewRingBg: Graphics;
+    private readonly _previewSprite: Sprite;
+    private readonly _carouselPillNode: Node;
+    private readonly _carouselPillLabel: Label;
+    private readonly _carouselMetaLabel: Label;
+    private _previewSpriteFrame: SpriteFrame | null = null;
+
+    private _choices: CarouselChoice[] = [RANDOM_CHOICE];
+    private _selectedIndex: number = 0;
 
     private readonly _endBadgeBg: Graphics;
     private readonly _endBadgeLabel: Label;
@@ -41,6 +68,8 @@ export class MenuScreensView {
     private readonly _statBestLabel: Label;
 
     constructor(canvasNode: Node, initialFruitId: string, bestPercent: number, callbacks: MenuCallbacks) {
+        this._callbacks = callbacks;
+
         // ============================================================
         // 1. START SCREEN
         // ============================================================
@@ -54,14 +83,14 @@ export class MenuScreensView {
         svG.rect(-1200, -1200, 2400, 2400);
         svG.fill();
 
-        const cardW = 340;
-        const cardH = 382;
+        const cardW = 344;
+        const cardH = 480;
         const startCard = UIBuilder.createUINode('StartCard', this.startRoot, cardW, cardH);
         UIBuilder.drawRoundedPanel(startCard, {
             width: cardW,
             height: cardH,
             radius: 30,
-            fillColor: new Color(255, 252, 244, 242),
+            fillColor: new Color(255, 252, 244, 244),
             strokeColor: new Color(255, 255, 255, 255),
             strokeWidth: 4,
             shadowColor: new Color(20, 42, 68, 70),
@@ -70,7 +99,7 @@ export class MenuScreensView {
 
         // Playful Fruit.io badge pill
         const tagNode = UIBuilder.createUINode('TagPill', startCard, 194, 26);
-        tagNode.setPosition(0, 152, 0);
+        tagNode.setPosition(0, 206, 0);
         UIBuilder.drawRoundedPanel(tagNode, {
             width: 194,
             height: 26,
@@ -83,14 +112,14 @@ export class MenuScreensView {
         });
 
         // Bold FRUIT.IO title
-        const titleLbl = UIBuilder.createLabel('GameTitle', startCard, 'FRUIT.IO', 52, new Color(255, 68, 108, 255), {
+        const titleLbl = UIBuilder.createLabel('GameTitle', startCard, 'FRUIT.IO', 46, new Color(255, 68, 108, 255), {
             bold: true,
             outlineColor: new Color(255, 198, 42, 255),
             outlineWidth: 4,
             width: 310,
-            height: 64,
+            height: 58,
         });
-        titleLbl.node.setPosition(0, 104, 0);
+        titleLbl.node.setPosition(0, 164, 0);
 
         const subLbl = UIBuilder.createLabel(
             'Subtitle',
@@ -100,63 +129,107 @@ export class MenuScreensView {
             new Color(92, 106, 128, 255),
             { width: 300 }
         );
-        subLbl.node.setPosition(0, 62, 0);
+        subLbl.node.setPosition(0, 126, 0);
 
-        // Character Selector header
-        const pickLbl = UIBuilder.createLabel(
-            'PickLabel',
-            startCard,
-            'CHOOSE YOUR FRUIT',
-            12,
-            new Color(122, 134, 156, 255),
-            { bold: true, width: 220 }
-        );
-        pickLbl.node.setPosition(0, 26, 0);
+        // Live 3D Fruit Preview Showcase Medallion
+        const previewFrame = UIBuilder.createUINode('FruitPreviewMedallion', startCard, 124, 124);
+        previewFrame.setPosition(0, 52, 0);
+        this._previewRingBg = previewFrame.addComponent(Graphics);
 
-        // Two fruit character buttons (Strawberry & Orange)
-        PLAYABLE_FRUIT_IDS.forEach((fid, idx) => {
-            const theme = getFruitThemeById(fid);
-            const btnX = idx === 0 ? -74 : 74;
-            const btnObj = UIBuilder.createPillButton(startCard, {
-                name: `FruitChoice_${fid}`,
-                label: theme.displayName.toUpperCase(),
-                width: 132,
-                height: 44,
-                radius: 16,
-                fillColor: new Color(theme.territoryColor.r, theme.territoryColor.g, theme.territoryColor.b, 255),
-                bottomLipColor: new Color(theme.bevelColor.r, theme.bevelColor.g, theme.bevelColor.b, 255),
-                fontSize: 15,
-                onClick: () => {
-                    this.highlightSelectedFruit(fid);
-                    callbacks.onSelectFruit(fid);
-                },
-            });
-            btnObj.node.setPosition(btnX, -14, 0);
-            this._fruitBtnGraphics.set(fid, { node: btnObj.node, g: btnObj.graphics });
+        const previewSpriteNode = UIBuilder.createUINode('FruitPreviewSprite', previewFrame, 118, 118);
+        const previewSprite = previewSpriteNode.addComponent(Sprite);
+        previewSprite.sizeMode = Sprite.SizeMode.CUSTOM;
+        this._previewSprite = previewSprite;
+
+        // Scalable Carousel Row: [ < ]  [ FRUIT / RANDOM ]  [ > ]
+        const prevBtn = UIBuilder.createPillButton(startCard, {
+            name: 'FruitPrevButton',
+            label: '<',
+            width: 46,
+            height: 46,
+            radius: 15,
+            fillColor: new Color(78, 98, 132, 255),
+            bottomLipColor: new Color(46, 62, 92, 255),
+            fontSize: 22,
+            onClick: () => {
+                this.cycleFruit(-1);
+            },
         });
-        this.highlightSelectedFruit(initialFruitId);
+        prevBtn.node.setPosition(-114, -42, 0);
+        this.prevFruitButtonNode = prevBtn.node;
+
+        const centerPill = UIBuilder.createPillButton(startCard, {
+            name: 'FruitChoicePill',
+            label: 'RANDOM',
+            width: 166,
+            height: 46,
+            radius: 16,
+            fillColor: RANDOM_CHOICE.fillColor,
+            bottomLipColor: RANDOM_CHOICE.bevelColor,
+            fontSize: 16,
+            onClick: () => {
+                // Quick-toggle back to RANDOM, or step into the first fruit when already on RANDOM
+                if (this._selectedIndex === 0 && this._choices.length > 1) {
+                    this.cycleFruit(1);
+                } else {
+                    this._selectByIndex(0, true);
+                }
+            },
+        });
+        centerPill.node.setPosition(0, -42, 0);
+        centerPill.label.overflow = Label.Overflow.SHRINK;
+        this._carouselPillNode = centerPill.node;
+        this._carouselPillLabel = centerPill.label;
+
+        const nextBtn = UIBuilder.createPillButton(startCard, {
+            name: 'FruitNextButton',
+            label: '>',
+            width: 46,
+            height: 46,
+            radius: 15,
+            fillColor: new Color(78, 98, 132, 255),
+            bottomLipColor: new Color(46, 62, 92, 255),
+            fontSize: 22,
+            onClick: () => {
+                this.cycleFruit(1);
+            },
+        });
+        nextBtn.node.setPosition(114, -42, 0);
+        this.nextFruitButtonNode = nextBtn.node;
+
+        this._carouselMetaLabel = UIBuilder.createLabel(
+            'CarouselMeta',
+            startCard,
+            'AUTO RANDOM  •  10 FRUITS',
+            11,
+            new Color(108, 122, 146, 255),
+            { bold: true, width: 280 }
+        );
+        this._carouselMetaLabel.node.setPosition(0, -82, 0);
+
+        this.setAvailableFruits(FRUIT_THEMES, initialFruitId);
 
         // Chunky PLAY Button
         const playBtn = UIBuilder.createPillButton(startCard, {
             name: 'PlayButton',
             label: 'PLAY NOW',
             width: 264,
-            height: 58,
+            height: 54,
             radius: 22,
             fillColor: new Color(56, 198, 92, 255),
             bottomLipColor: new Color(28, 138, 56, 255),
             fontSize: 24,
             onClick: callbacks.onPlay,
         });
-        playBtn.node.setPosition(0, -88, 0);
+        playBtn.node.setPosition(0, -130, 0);
         this.playButtonNode = playBtn.node;
 
         // Best score & controls footer bar
-        const footerNode = UIBuilder.createUINode('FooterStrip', startCard, 286, 36);
-        footerNode.setPosition(0, -150, 0);
+        const footerNode = UIBuilder.createUINode('FooterStrip', startCard, 286, 34);
+        footerNode.setPosition(0, -192, 0);
         UIBuilder.drawRoundedPanel(footerNode, {
             width: 286,
-            height: 36,
+            height: 34,
             radius: 14,
             fillColor: new Color(238, 243, 250, 255),
         });
@@ -255,24 +328,106 @@ export class MenuScreensView {
         this.endRoot.active = false;
     }
 
+    public setPreviewTexture(renderTexture: RenderTexture): void {
+        if (this._previewSpriteFrame) {
+            this._previewSpriteFrame.destroy();
+        }
+        const sf = new SpriteFrame();
+        sf.packable = false;
+        sf.texture = renderTexture;
+        sf.flipUVY = false;
+        this._previewSpriteFrame = sf;
+        this._previewSprite.spriteFrame = sf;
+    }
+
+    public setAvailableFruits(themes: readonly FruitTheme[], selectedId?: string): void {
+        const currentId = selectedId ?? this._choices[this._selectedIndex]?.id ?? RANDOM_FRUIT_ID;
+        this._choices = [
+            RANDOM_CHOICE,
+            ...themes.map((t) => ({
+                id: t.id,
+                label: t.displayName.toUpperCase(),
+                fillColor: new Color(t.territoryColor.r, t.territoryColor.g, t.territoryColor.b, 255),
+                bevelColor: new Color(t.bevelColor.r, t.bevelColor.g, t.bevelColor.b, 255),
+                isRandom: false,
+            })),
+        ];
+        this.highlightSelectedFruit(currentId);
+    }
+
+    public cycleFruit(delta: number): string {
+        const count = this._choices.length;
+        if (count === 0) return RANDOM_FRUIT_ID;
+        const nextIdx = (((this._selectedIndex + delta) % count) + count) % count;
+        return this._selectByIndex(nextIdx, true);
+    }
+
     public highlightSelectedFruit(selectedId: string): void {
-        PLAYABLE_FRUIT_IDS.forEach((fid) => {
-            const entry = this._fruitBtnGraphics.get(fid);
-            if (!entry) return;
-            const theme = getFruitThemeById(fid);
-            const selected = fid === selectedId;
-            UIBuilder.drawRoundedPanel(entry.node, {
-                width: 132,
-                height: 44,
-                radius: 16,
-                fillColor: new Color(theme.territoryColor.r, theme.territoryColor.g, theme.territoryColor.b, 255),
-                strokeColor: selected ? new Color(30, 46, 72, 255) : new Color(255, 255, 255, 170),
-                strokeWidth: selected ? 4.5 : 2,
-                shadowColor: new Color(theme.bevelColor.r, theme.bevelColor.g, theme.bevelColor.b, 255),
-                shadowOffsetY: -6,
-            });
-            entry.node.setScale(selected ? 1.06 : 0.96, selected ? 1.06 : 0.96, 1);
+        let idx = this._choices.findIndex((c) => c.id === selectedId);
+        if (idx < 0) idx = 0;
+        this._selectByIndex(idx, false);
+    }
+
+    private _selectByIndex(index: number, notify: boolean): string {
+        const clamped = Math.max(0, Math.min(this._choices.length - 1, index));
+        this._selectedIndex = clamped;
+        const choice = this._choices[clamped] ?? RANDOM_CHOICE;
+        const totalFruits = Math.max(0, this._choices.length - 1);
+
+        UIBuilder.drawRoundedPanel(this._carouselPillNode, {
+            width: 166,
+            height: 46,
+            radius: 16,
+            fillColor: choice.fillColor,
+            strokeColor: new Color(255, 255, 255, 230),
+            strokeWidth: 3,
+            shadowColor: choice.bevelColor,
+            shadowOffsetY: -6,
         });
+        this._carouselPillLabel.string = choice.label;
+        this._drawPreviewMedallion(choice);
+
+        if (choice.isRandom) {
+            this._carouselMetaLabel.string = `AUTO RANDOM  •  ${totalFruits} FRUITS`;
+        } else {
+            this._carouselMetaLabel.string = `${clamped} / ${totalFruits}  •  TAP NAME FOR RANDOM`;
+        }
+
+        if (notify) {
+            this._callbacks.onSelectFruit(choice.id);
+        }
+        return choice.id;
+    }
+
+    private _drawPreviewMedallion(choice: CarouselChoice): void {
+        const g = this._previewRingBg;
+        g.clear();
+
+        // Soft drop shadow
+        g.fillColor = new Color(24, 42, 68, 34);
+        g.circle(0, -4, 60);
+        g.fill();
+
+        // Soft pastel disc tinted gently by the selected fruit so its 3D silhouette pops cleanly
+        const fc = choice.fillColor;
+        const pastelR = Math.round(fc.r * 0.22 + 255 * 0.78);
+        const pastelG = Math.round(fc.g * 0.22 + 255 * 0.78);
+        const pastelB = Math.round(fc.b * 0.22 + 255 * 0.78);
+        g.fillColor = new Color(pastelR, pastelG, pastelB, 255);
+        g.circle(0, 0, 58);
+        g.fill();
+
+        // Crisp accent outer ring matching the selected fruit pill
+        g.strokeColor = new Color(fc.r, fc.g, fc.b, 210);
+        g.lineWidth = 4;
+        g.circle(0, 0, 57);
+        g.stroke();
+
+        // Subtle inner glossy highlight ring
+        g.strokeColor = new Color(255, 255, 255, 195);
+        g.lineWidth = 2;
+        g.circle(0, 0, 53);
+        g.stroke();
     }
 
     public showStart(bestPercent: number): void {
@@ -342,6 +497,10 @@ export class MenuScreensView {
     }
 
     public destroy(): void {
+        if (this._previewSpriteFrame) {
+            this._previewSpriteFrame.destroy();
+            this._previewSpriteFrame = null;
+        }
         if (this.startRoot.isValid) this.startRoot.destroy();
         if (this.endRoot.isValid) this.endRoot.destroy();
     }

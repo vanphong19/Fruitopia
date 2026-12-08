@@ -28,8 +28,8 @@ export interface IGameConfig {
     readonly MINIMAP_RES: number;
 }
 
-const GRID_SIZE = 160;
-const ARENA_RADIUS_CELLS = 74;
+const GRID_SIZE = 320;
+const ARENA_RADIUS_CELLS = 150;
 const CELL_WORLD_SIZE = 0.35;
 
 export const GameConfig: IGameConfig = {
@@ -45,9 +45,9 @@ export const GameConfig: IGameConfig = {
     TRAIL_HALF_WIDTH: 0.44,
     TRAIL_POINT_STEP: 0.24,
 
-    START_BASE_RADIUS_CELLS: 10,
+    START_BASE_RADIUS_CELLS: 12,
     SELF_TRAIL_GRACE_CELLS: 12,
-    BOT_COUNT: 5,
+    BOT_COUNT: 8,
     BOT_RESPAWN_DELAY: 3.5,
     VICTORY_PERCENT: 95.0,
     LETHAL_BOUNDARY: false,
@@ -55,9 +55,9 @@ export const GameConfig: IGameConfig = {
     CAMERA_FOV: 46,
     CAMERA_PITCH_DEG: 54,
     CAMERA_BASE_DIST: 21.5,
-    CAMERA_MAX_ZOOM_BONUS: 3.8,
+    CAMERA_MAX_ZOOM_BONUS: 5.5,
     CAMERA_FOLLOW_DAMPING: 12.0,
 
-    TEXTURE_RES: 512,
+    TEXTURE_RES: 1024,
     MINIMAP_RES: 128,
 };

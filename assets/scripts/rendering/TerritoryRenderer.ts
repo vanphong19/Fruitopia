@@ -60,7 +60,7 @@ export class TerritoryRenderer {
         });
 
         // Build crisp circular 3D disk mesh so arena perimeter is geometrically smooth
-        this._mesh = this._createCircularArenaMesh(config.ARENA_RADIUS_WORLD, config.WORLD_SIZE, 72);
+        this._mesh = this._createCircularArenaMesh(config.ARENA_RADIUS_WORLD, config.WORLD_SIZE, 96);
 
         this._material = new Material();
         this._material.initialize({
@@ -363,6 +363,16 @@ export class TerritoryRenderer {
             return 0;
         });
 
+        const diamond = make((x, y) => {
+            const d1 = (x + y) % 12;
+            const d2 = (x - y + 24) % 12;
+            if (d1 === 0 || d1 === 1 || d2 === 0 || d2 === 1) return 2;
+            const cx = (x % 12) - 6;
+            const cy = (y % 12) - 6;
+            if (Math.abs(cx) + Math.abs(cy) <= 2) return 1;
+            return 0;
+        });
+
         return {
             seeds,
             citrus,
@@ -370,6 +380,7 @@ export class TerritoryRenderer {
             melon,
             dots,
             berry: dots,
+            diamond,
         };
     }
 

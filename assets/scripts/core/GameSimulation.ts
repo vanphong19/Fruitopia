@@ -1,4 +1,10 @@
-import { BOT_NAME_POOL, FRUIT_THEMES, FruitTheme, getFruitThemeById } from '../config/FruitCatalog';
+import {
+    BOT_NAME_POOL,
+    FRUIT_THEMES,
+    FruitTheme,
+    RANDOM_FRUIT_ID,
+    getFruitThemeById,
+} from '../config/FruitCatalog';
 import { GameConfig, IGameConfig } from '../config/GameConfig';
 import { BotBrain, BotMemory, createBotMemory } from './BotBrain';
 import { CombatResolver } from './CombatResolver';
@@ -14,8 +20,9 @@ export interface Vec2XZ {
 
 export interface ContestantState {
     readonly id: number;
-    readonly name: string;
-    readonly theme: FruitTheme;
+    name: string;
+    theme: FruitTheme;
+    visualVersion: number;
     readonly isBot: boolean;
     alive: boolean;
     x: number;
@@ -90,6 +97,8 @@ export class GameSimulation {
     private readonly _rng: RandomSource;
     private readonly _pendingEvents: SimEvent[] = [];
     private readonly _tempEntered: number[] = [];
+    private _availableThemes: FruitTheme[] = FRUIT_THEMES.slice();
+    private _lastRandomPlayerFruitId: string | null = null;
 
     constructor(config: IGameConfig = GameConfig, rng: RandomSource = new DefaultRandom()) {
         this.config = config;
@@ -97,14 +106,24 @@ export class GameSimulation {
         this.grid = new TerritoryGrid(config);
     }
 
-    public startAttractMode(selectedFruitId: string = 'strawberry'): void {
+    public setAvailableThemes(themes: readonly FruitTheme[]): void {
+        if (themes.length > 0) {
+            this._availableThemes = themes.slice();
+        }
+    }
+
+    public get availableThemes(): readonly FruitTheme[] {
+        return this._availableThemes;
+    }
+
+    public startAttractMode(selectedFruitId: string = RANDOM_FRUIT_ID): void {
         this.phase = 'MENU_ATTRACT';
         this.elapsedPlaySec = 0;
         this.endReason = '';
         this._setupMatch(false, selectedFruitId, 'You');
     }
 
-    public startMatch(selectedFruitId: string = 'strawberry', playerName: string = 'You'): void {
+    public startMatch(selectedFruitId: string = RANDOM_FRUIT_ID, playerName: string = 'You'): void {
         this.phase = 'PLAYING';
         this.elapsedPlaySec = 0;
         this.endReason = '';
@@ -172,6 +191,7 @@ export class GameSimulation {
                 if (c.isBot && (this.phase === 'PLAYING' || this.phase === 'MENU_ATTRACT')) {
                     c.respawnTimer -= dt;
                     if (c.respawnTimer <= 0) {
+                        this._rotateBotThemeForRespawn(c);
                         this.spawnContestant(c);
                     }
                 }
@@ -489,10 +509,13 @@ export class GameSimulation {
         this.contestants = [];
         this._pendingEvents.length = 0;
 
-        const playerTheme = getFruitThemeById(selectedFruitId);
+        const pool = this._availableThemes.length > 0 ? this._availableThemes : FRUIT_THEMES;
         let nextId = 1;
+        let excludedPlayerThemeId: string | null = null;
 
         if (includePlayer) {
+            const playerTheme = this._resolvePlayerTheme(selectedFruitId);
+            excludedPlayerThemeId = playerTheme.id;
             const player = this._createContestant(nextId++, playerName || 'You', playerTheme, false);
             this.player = player;
             this.contestants.push(player);
@@ -500,16 +523,23 @@ export class GameSimulation {
             this.player = null;
         }
 
-        // Pick distinct bot themes (always excluding player's selected theme first)
-        const botThemes = FRUIT_THEMES.filter((t) => t.id !== playerTheme.id);
+        // Shuffle distinct bot themes (always excluding player's active theme when other models exist)
+        let botCandidates = excludedPlayerThemeId
+            ? pool.filter((t) => t.id !== excludedPlayerThemeId)
+            : pool.slice();
+        if (botCandidates.length === 0) {
+            botCandidates = pool.slice();
+        }
+        const shuffledBotThemes = this._shuffle(botCandidates);
         const usedNames = new Set<string>();
         const botCount = this.config.BOT_COUNT;
 
         for (let i = 0; i < botCount; i++) {
-            const theme = botThemes[i % botThemes.length];
+            const theme = shuffledBotThemes[i % shuffledBotThemes.length];
             let botName = theme.displayName;
             if (usedNames.has(botName)) {
-                botName = BOT_NAME_POOL[i % BOT_NAME_POOL.length];
+                const alt = BOT_NAME_POOL.find((n) => !usedNames.has(n));
+                botName = alt ?? BOT_NAME_POOL[i % BOT_NAME_POOL.length];
             }
             usedNames.add(botName);
             const bot = this._createContestant(nextId++, botName, theme, true);
@@ -525,13 +555,82 @@ export class GameSimulation {
         }
 
         const bots = this.contestants.filter((c) => c.isBot);
-        const ringR = this.config.ARENA_RADIUS_CELLS * 0.58;
         for (let i = 0; i < bots.length; i++) {
             const theta = (i / Math.max(1, bots.length)) * Math.PI * 2 + 0.35;
+            const ringFactor = bots.length >= 6 ? (i % 2 === 0 ? 0.42 : 0.72) : 0.58;
+            const ringR = this.config.ARENA_RADIUS_CELLS * ringFactor;
             const gx = Math.floor(this.grid.centerCell + Math.cos(theta) * ringR);
             const gz = Math.floor(this.grid.centerCell + Math.sin(theta) * ringR);
             this.spawnContestant(bots[i], { gx, gz });
         }
+    }
+
+    private _resolvePlayerTheme(selectedFruitId: string): FruitTheme {
+        const pool = this._availableThemes.length > 0 ? this._availableThemes : FRUIT_THEMES;
+        if (!selectedFruitId || selectedFruitId === RANDOM_FRUIT_ID) {
+            let candidates = pool;
+            if (pool.length > 1 && this._lastRandomPlayerFruitId) {
+                const withoutLast = pool.filter((t) => t.id !== this._lastRandomPlayerFruitId);
+                if (withoutLast.length > 0) {
+                    candidates = withoutLast;
+                }
+            }
+            const pick = candidates[Math.floor(this._rng.next() * candidates.length)] ?? pool[0];
+            this._lastRandomPlayerFruitId = pick.id;
+            return pick;
+        }
+        return getFruitThemeById(selectedFruitId, pool);
+    }
+
+    private _rotateBotThemeForRespawn(bot: ContestantState): void {
+        const pool = this._availableThemes.length > 0 ? this._availableThemes : FRUIT_THEMES;
+        if (pool.length <= 1) return;
+
+        const aliveThemeIds = new Set<string>();
+        const aliveNames = new Set<string>();
+        for (let i = 0; i < this.contestants.length; i++) {
+            const other = this.contestants[i];
+            if (other.alive && other.id !== bot.id) {
+                aliveThemeIds.add(other.theme.id);
+                aliveNames.add(other.name);
+            }
+        }
+
+        let candidates = pool.filter((t) => !aliveThemeIds.has(t.id) && t.id !== bot.theme.id);
+        if (candidates.length === 0) {
+            candidates = pool.filter((t) => !aliveThemeIds.has(t.id));
+        }
+        if (candidates.length === 0) {
+            candidates = pool.filter((t) => (!this.player || t.id !== this.player.theme.id) && t.id !== bot.theme.id);
+        }
+        if (candidates.length === 0) {
+            candidates = pool.filter((t) => t.id !== bot.theme.id);
+        }
+        if (candidates.length === 0) return;
+
+        const nextTheme = candidates[Math.floor(this._rng.next() * candidates.length)] ?? candidates[0];
+        if (nextTheme.id !== bot.theme.id) {
+            bot.theme = nextTheme;
+            bot.visualVersion++;
+        }
+
+        let nextName = nextTheme.displayName;
+        if (aliveNames.has(nextName)) {
+            const alt = BOT_NAME_POOL.find((n) => !aliveNames.has(n));
+            if (alt) nextName = alt;
+        }
+        bot.name = nextName;
+    }
+
+    private _shuffle<T>(items: readonly T[]): T[] {
+        const out = items.slice();
+        for (let i = out.length - 1; i > 0; i--) {
+            const j = Math.floor(this._rng.next() * (i + 1));
+            const tmp = out[i];
+            out[i] = out[j];
+            out[j] = tmp;
+        }
+        return out;
     }
 
     private _createContestant(id: number, name: string, theme: FruitTheme, isBot: boolean): ContestantState {
@@ -539,6 +638,7 @@ export class GameSimulation {
             id,
             name,
             theme,
+            visualVersion: 1,
             isBot,
             alive: false,
             x: 0,

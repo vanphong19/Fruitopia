@@ -1,0 +1,385 @@
+{
+  "ver": "2.3.14",
+  "importer": "gltf",
+  "imported": true,
+  "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356",
+  "files": [],
+  "subMetas": {
+    "39259": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@39259",
+      "displayName": "",
+      "id": "39259",
+      "name": "Pineapple_CrownInner2.mesh",
+      "userData": {
+        "gltfIndex": 9,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "40586": {
+      "importer": "gltf-embeded-image",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@40586",
+      "displayName": "",
+      "id": "40586",
+      "name": "UnnamedImage.image",
+      "userData": {
+        "gltfIndex": 0,
+        "fixAlphaTransparencyArtifacts": true,
+        "hasAlpha": false,
+        "type": "texture"
+      },
+      "ver": "1.0.3",
+      "imported": true,
+      "files": [
+        ".json",
+        ".png"
+      ],
+      "subMetas": {}
+    },
+    "e334a": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@e334a",
+      "displayName": "",
+      "id": "e334a",
+      "name": "Pineapple_Body.mesh",
+      "userData": {
+        "gltfIndex": 0,
+        "triangleCount": 14560
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "503ba": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@503ba",
+      "displayName": "",
+      "id": "503ba",
+      "name": "Pineapple_CrownOuter0.mesh",
+      "userData": {
+        "gltfIndex": 1,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "cbb56": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@cbb56",
+      "displayName": "",
+      "id": "cbb56",
+      "name": "Pineapple_CrownOuter1.mesh",
+      "userData": {
+        "gltfIndex": 2,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "bd72b": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@bd72b",
+      "displayName": "",
+      "id": "bd72b",
+      "name": "Pineapple_CrownOuter2.mesh",
+      "userData": {
+        "gltfIndex": 3,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "0d493": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@0d493",
+      "displayName": "",
+      "id": "0d493",
+      "name": "Pineapple_CrownOuter3.mesh",
+      "userData": {
+        "gltfIndex": 4,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "4938e": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@4938e",
+      "displayName": "",
+      "id": "4938e",
+      "name": "Pineapple_CrownOuter4.mesh",
+      "userData": {
+        "gltfIndex": 5,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "45c0f": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@45c0f",
+      "displayName": "",
+      "id": "45c0f",
+      "name": "Pineapple_CrownOuter5.mesh",
+      "userData": {
+        "gltfIndex": 6,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "fe7f0": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@fe7f0",
+      "displayName": "",
+      "id": "fe7f0",
+      "name": "Pineapple_CrownInner0.mesh",
+      "userData": {
+        "gltfIndex": 7,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "0624f": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@0624f",
+      "displayName": "",
+      "id": "0624f",
+      "name": "Pineapple_CrownInner1.mesh",
+      "userData": {
+        "gltfIndex": 8,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "7fc88": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@7fc88",
+      "displayName": "",
+      "id": "7fc88",
+      "name": "Pineapple_CrownInner3.mesh",
+      "userData": {
+        "gltfIndex": 10,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "1f499": {
+      "importer": "gltf-mesh",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@1f499",
+      "displayName": "",
+      "id": "1f499",
+      "name": "Pineapple_CrownCenter.mesh",
+      "userData": {
+        "gltfIndex": 11,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "e39f7": {
+      "importer": "texture",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@e39f7",
+      "displayName": "",
+      "id": "e39f7",
+      "name": "UnnamedTexture.texture",
+      "userData": {
+        "wrapModeS": "repeat",
+        "wrapModeT": "repeat",
+        "minfilter": "linear",
+        "magfilter": "linear",
+        "mipfilter": "none",
+        "anisotropy": 0,
+        "isUuid": true,
+        "imageUuidOrDatabaseUri": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@40586"
+      },
+      "ver": "1.0.22",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "f80e9": {
+      "importer": "gltf-material",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@f80e9",
+      "displayName": "",
+      "id": "f80e9",
+      "name": "PineappleSkin.material",
+      "userData": {
+        "gltfIndex": 0
+      },
+      "ver": "1.0.14",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "a777f": {
+      "importer": "gltf-material",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@a777f",
+      "displayName": "",
+      "id": "a777f",
+      "name": "LeafLight.material",
+      "userData": {
+        "gltfIndex": 1
+      },
+      "ver": "1.0.14",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "8d992": {
+      "importer": "gltf-material",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@8d992",
+      "displayName": "",
+      "id": "8d992",
+      "name": "LeafGreen.material",
+      "userData": {
+        "gltfIndex": 2
+      },
+      "ver": "1.0.14",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "8d941": {
+      "importer": "gltf-scene",
+      "uuid": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@8d941",
+      "displayName": "",
+      "id": "8d941",
+      "name": "Pineapple.prefab",
+      "userData": {
+        "gltfIndex": 0
+      },
+      "ver": "1.0.14",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    }
+  },
+  "userData": {
+    "imageMetas": [
+      {
+        "uri": "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@40586"
+      }
+    ],
+    "lods": {
+      "enable": false,
+      "hasBuiltinLOD": false,
+      "options": [
+        {
+          "screenRatio": 0.25,
+          "faceCount": 1
+        },
+        {
+          "screenRatio": 0.125,
+          "faceCount": 0.25
+        },
+        {
+          "screenRatio": 0.01,
+          "faceCount": 0.1
+        }
+      ]
+    },
+    "assetFinder": {
+      "meshes": [
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@e334a",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@503ba",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@cbb56",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@bd72b",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@0d493",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@4938e",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@45c0f",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@fe7f0",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@0624f",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@39259",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@7fc88",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@1f499"
+      ],
+      "skeletons": [],
+      "textures": [
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@e39f7"
+      ],
+      "materials": [
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@f80e9",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@a777f",
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@8d992"
+      ],
+      "scenes": [
+        "742aba1b-5df6-4926-b1fb-ccfcdb9f0356@8d941"
+      ]
+    }
+  }
+}

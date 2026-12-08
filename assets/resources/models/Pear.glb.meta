@@ -1,0 +1,214 @@
+{
+  "ver": "2.3.14",
+  "importer": "gltf",
+  "imported": true,
+  "uuid": "7bd7e27e-495c-42b2-9881-0e3e84e32f64",
+  "files": [],
+  "subMetas": {
+    "34008": {
+      "importer": "gltf-scene",
+      "uuid": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@34008",
+      "displayName": "",
+      "id": "34008",
+      "name": "Pear.prefab",
+      "userData": {
+        "gltfIndex": 0
+      },
+      "ver": "1.0.14",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "40586": {
+      "importer": "gltf-embeded-image",
+      "uuid": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@40586",
+      "displayName": "",
+      "id": "40586",
+      "name": "UnnamedImage.image",
+      "userData": {
+        "gltfIndex": 0,
+        "fixAlphaTransparencyArtifacts": true,
+        "hasAlpha": false,
+        "type": "texture"
+      },
+      "ver": "1.0.3",
+      "imported": true,
+      "files": [
+        ".json",
+        ".png"
+      ],
+      "subMetas": {}
+    },
+    "c22dd": {
+      "importer": "gltf-mesh",
+      "uuid": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@c22dd",
+      "displayName": "",
+      "id": "c22dd",
+      "name": "Pear_Body.mesh",
+      "userData": {
+        "gltfIndex": 0,
+        "triangleCount": 14560
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "955f3": {
+      "importer": "gltf-mesh",
+      "uuid": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@955f3",
+      "displayName": "",
+      "id": "955f3",
+      "name": "Pear_Stem.mesh",
+      "userData": {
+        "gltfIndex": 1,
+        "triangleCount": 2816
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "9bda6": {
+      "importer": "gltf-mesh",
+      "uuid": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@9bda6",
+      "displayName": "",
+      "id": "9bda6",
+      "name": "Pear_Leaf.mesh",
+      "userData": {
+        "gltfIndex": 2,
+        "triangleCount": 700
+      },
+      "ver": "1.1.1",
+      "imported": true,
+      "files": [
+        ".bin",
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "e39f7": {
+      "importer": "texture",
+      "uuid": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@e39f7",
+      "displayName": "",
+      "id": "e39f7",
+      "name": "UnnamedTexture.texture",
+      "userData": {
+        "wrapModeS": "repeat",
+        "wrapModeT": "repeat",
+        "minfilter": "linear",
+        "magfilter": "linear",
+        "mipfilter": "none",
+        "anisotropy": 0,
+        "isUuid": true,
+        "imageUuidOrDatabaseUri": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@40586"
+      },
+      "ver": "1.0.22",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "657b3": {
+      "importer": "gltf-material",
+      "uuid": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@657b3",
+      "displayName": "",
+      "id": "657b3",
+      "name": "PearSkin.material",
+      "userData": {
+        "gltfIndex": 0
+      },
+      "ver": "1.0.14",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "29ebc": {
+      "importer": "gltf-material",
+      "uuid": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@29ebc",
+      "displayName": "",
+      "id": "29ebc",
+      "name": "Stem.material",
+      "userData": {
+        "gltfIndex": 1
+      },
+      "ver": "1.0.14",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    },
+    "8d992": {
+      "importer": "gltf-material",
+      "uuid": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@8d992",
+      "displayName": "",
+      "id": "8d992",
+      "name": "LeafGreen.material",
+      "userData": {
+        "gltfIndex": 2
+      },
+      "ver": "1.0.14",
+      "imported": true,
+      "files": [
+        ".json"
+      ],
+      "subMetas": {}
+    }
+  },
+  "userData": {
+    "imageMetas": [
+      {
+        "uri": "7bd7e27e-495c-42b2-9881-0e3e84e32f64@40586"
+      }
+    ],
+    "lods": {
+      "enable": false,
+      "hasBuiltinLOD": false,
+      "options": [
+        {
+          "screenRatio": 0.25,
+          "faceCount": 1
+        },
+        {
+          "screenRatio": 0.125,
+          "faceCount": 0.25
+        },
+        {
+          "screenRatio": 0.01,
+          "faceCount": 0.1
+        }
+      ]
+    },
+    "assetFinder": {
+      "meshes": [
+        "7bd7e27e-495c-42b2-9881-0e3e84e32f64@c22dd",
+        "7bd7e27e-495c-42b2-9881-0e3e84e32f64@955f3",
+        "7bd7e27e-495c-42b2-9881-0e3e84e32f64@9bda6"
+      ],
+      "skeletons": [],
+      "textures": [
+        "7bd7e27e-495c-42b2-9881-0e3e84e32f64@e39f7"
+      ],
+      "materials": [
+        "7bd7e27e-495c-42b2-9881-0e3e84e32f64@657b3",
+        "7bd7e27e-495c-42b2-9881-0e3e84e32f64@29ebc",
+        "7bd7e27e-495c-42b2-9881-0e3e84e32f64@8d992"
+      ],
+      "scenes": [
+        "7bd7e27e-495c-42b2-9881-0e3e84e32f64@34008"
+      ]
+    }
+  }
+}

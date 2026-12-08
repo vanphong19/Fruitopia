@@ -1,6 +1,7 @@
 import {
     Color,
     DirectionalLight,
+    EffectAsset,
     Material,
     Mesh,
     MeshRenderer,
@@ -69,7 +70,7 @@ export class ArenaEnvironment {
         const haloMesh = this._createRingMesh(
             config.ARENA_RADIUS_WORLD + 0.9,
             config.ARENA_RADIUS_WORLD + 3.2,
-            72,
+            96,
             0
         );
         this._meshes.push(haloMesh);
@@ -87,7 +88,7 @@ export class ArenaEnvironment {
 
         // 1. Thick extruded circular island pedestal underneath arena (warm biscuit/wood tone)
         const baseGeo = primitives.cylinder(r + 0.65, r + 1.05, 1.55, {
-            radialSegments: 72,
+            radialSegments: 96,
             heightSegments: 1,
             capped: true,
         });
@@ -108,7 +109,7 @@ export class ArenaEnvironment {
             : new Color(244, 192, 122, 255);
         const rimGeo = primitives.torus(r + 0.36, 0.38, {
             radialSegments: 12,
-            tubularSegments: 72,
+            tubularSegments: 96,
         });
         const rimMesh = utils.MeshUtils.createMesh(rimGeo);
         this._meshes.push(rimMesh);
@@ -180,10 +181,15 @@ export class ArenaEnvironment {
 
     private _createLitColorMaterial(color: Color, roughness: number): Material {
         const mat = new Material();
-        mat.initialize({ effectName: 'builtin-standard' });
-        mat.setProperty('albedo', color);
-        mat.setProperty('metallic', 0.05);
-        mat.setProperty('roughness', roughness);
+        if (EffectAsset.get('builtin-standard')) {
+            mat.initialize({ effectName: 'builtin-standard' });
+            mat.setProperty('albedo', color);
+            mat.setProperty('metallic', 0.05);
+            mat.setProperty('roughness', roughness);
+        } else {
+            mat.initialize({ effectName: 'builtin-unlit' });
+            mat.setProperty('mainColor', color);
+        }
         this._materials.push(mat);
         return mat;
     }

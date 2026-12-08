@@ -54,6 +54,7 @@ export class HudView {
     private _toastTimer: number = 0;
     private _hintTimer: number = 4.2;
     private _lastBarWidth: number = -1;
+    private _lastBarThemeId: string = '';
     private readonly _tmpScreenPos = new Vec3();
     private readonly _tmpWorldPos = new Vec3();
 
@@ -285,6 +286,8 @@ export class HudView {
             this._hintNode.active = true;
             this._toastTimer = 0;
             this._toastNode.active = false;
+            this._lastBarWidth = -1;
+            this._lastBarThemeId = '';
         }
     }
 
@@ -319,8 +322,9 @@ export class HudView {
             this._killsLabel.string = `SLICED: ${player.kills}`;
 
             const targetBarW = Math.max(8, Math.min(162, (pct / 100) * 162));
-            if (Math.abs(targetBarW - this._lastBarWidth) > 0.5) {
+            if (Math.abs(targetBarW - this._lastBarWidth) > 0.5 || this._lastBarThemeId !== player.theme.id) {
                 this._lastBarWidth = targetBarW;
+                this._lastBarThemeId = player.theme.id;
                 this._progressFill.clear();
                 const tc = player.theme.territoryColor;
                 this._progressFill.fillColor = new Color(tc.r, tc.g, tc.b, 255);

@@ -72,8 +72,11 @@ async function getQA(page) {
         return {
             ready: qa.ready,
             modelsLoaded: qa.modelsLoaded,
+            loadedModelIds: qa.loadedModelIds,
             phase: qa.phase,
             selectedFruit: qa.selectedFruit,
+            activePlayerFruit: qa.activePlayerFruit,
+            activeBotFruits: qa.activeBotFruits,
             fps: qa.fps,
             player: qa.player,
             aliveBots: qa.aliveBots,
@@ -123,10 +126,19 @@ async function run() {
         console.log(`  [${pass ? 'PASS' : 'FAIL'}] ${name} — ${detail}`);
     };
 
-    const browser = await chromium.launch({
-        headless: false,
-        args: ['--force-device-scale-factor=1', '--use-gl=angle'],
-    });
+    let browser;
+    try {
+        browser = await chromium.launch({
+            headless: false,
+            args: ['--force-device-scale-factor=1', '--use-gl=angle'],
+        });
+    } catch {
+        browser = await chromium.launch({
+            channel: 'chrome',
+            headless: false,
+            args: ['--force-device-scale-factor=1', '--use-gl=angle'],
+        });
+    }
 
     try {
         // ============================================================
@@ -156,19 +168,41 @@ async function run() {
         const startQA = await getQA(page);
 
         recordCheck(
-            'Desktop load & GLB models',
-            Boolean(startQA && startQA.ready && startQA.modelsLoaded === 2),
-            `ready=${startQA?.ready}, modelsLoaded=${startQA?.modelsLoaded}, fps=${startQA?.fps}, aliveBots=${startQA?.aliveBots}`
+            'Desktop load & all 10 dynamic GLB models',
+            Boolean(startQA && startQA.ready && startQA.modelsLoaded === 10 && startQA.selectedFruit === 'random'),
+            `ready=${startQA?.ready}, modelsLoaded=${startQA?.modelsLoaded}, ids=[${(startQA?.loadedModelIds || []).join(',')}], selected=${startQA?.selectedFruit}, fps=${startQA?.fps}, aliveBots=${startQA?.aliveBots}`
         );
 
         await page.screenshot({ path: path.join(SHOTS_DIR, '01_desktop_start_screen.png') });
         report.screenshots.push('01_desktop_start_screen.png');
 
-        // Click PLAY NOW button (center of canvas, slightly below middle: y = -88 in 640 logical height -> +88/640*720 = +99px below center)
+        // Verify Start Menu Carousel arrow clicks cycle through loaded fruits & return cleanly to RANDOM
         const canvasBox = await page.locator('#GameCanvas').boundingBox();
         const cx = canvasBox ? canvasBox.x + canvasBox.width * 0.5 : 640;
         const cy = canvasBox ? canvasBox.y + canvasBox.height * 0.5 : 360;
-        const playBtnY = cy + (88 / 640) * (canvasBox ? canvasBox.height : 720);
+        const uiScale = (canvasBox ? canvasBox.height : 720) / 640;
+        const nextArrowX = cx + 114 * uiScale;
+        const prevArrowX = cx - 114 * uiScale;
+        const carouselY = cy + 42 * uiScale; // logical y = -42 -> below center
+
+        await page.mouse.click(nextArrowX, carouselY);
+        await page.waitForTimeout(300);
+        const afterNextQA = await getQA(page);
+        await page.screenshot({ path: path.join(SHOTS_DIR, '01b_desktop_preview_apple.png') });
+        report.screenshots.push('01b_desktop_preview_apple.png');
+
+        await page.mouse.click(prevArrowX, carouselY);
+        await page.waitForTimeout(250);
+        const afterPrevQA = await getQA(page);
+
+        recordCheck(
+            'Start Menu Carousel switches fruits & returns to Random',
+            afterNextQA?.selectedFruit === 'apple' && afterPrevQA?.selectedFruit === 'random',
+            `afterNext=${afterNextQA?.selectedFruit}, afterPrev=${afterPrevQA?.selectedFruit}`
+        );
+
+        // Click PLAY NOW button (logical y = -130 in 640 logical height)
+        const playBtnY = cy + 130 * uiScale;
         await page.mouse.click(cx, playBtnY);
         await page.waitForTimeout(450);
 
@@ -183,17 +217,25 @@ async function run() {
         const initialPos = { x: afterPlay?.player?.x ?? 0, z: afterPlay?.player?.z ?? 0 };
         const initialCam = afterPlay?.cameraPos ?? { x: 0, y: 0, z: 0 };
 
+        const uniqueMatchFruits = new Set([
+            ...(afterPlay?.activePlayerFruit ? [afterPlay.activePlayerFruit] : []),
+            ...(afterPlay?.activeBotFruits || []),
+        ]);
         recordCheck(
-            'Start match via Play button',
-            afterPlay?.phase === 'PLAYING' && Boolean(afterPlay?.player?.alive) && initialPct > 0.5,
-            `phase=${afterPlay?.phase}, initialPct=${initialPct}%, aliveBots=${afterPlay?.aliveBots}`
+            'Start match via Play button (Random mode + 9 unique fruits)',
+            afterPlay?.phase === 'PLAYING' &&
+                Boolean(afterPlay?.player?.alive) &&
+                initialPct > 0.3 &&
+                Boolean(afterPlay?.activePlayerFruit) &&
+                uniqueMatchFruits.size === 9,
+            `phase=${afterPlay?.phase}, playerFruit=${afterPlay?.activePlayerFruit}, bots=[${(afterPlay?.activeBotFruits || []).join(',')}], initialPct=${initialPct}%`
         );
 
         await page.screenshot({ path: path.join(SHOTS_DIR, '02_desktop_match_start.png') });
         report.screenshots.push('02_desktop_match_start.png');
 
-        // Drive North using WASD to leave base cleanly and emit glossy trail
-        await holdKey(page, 'KeyW', 450);
+        // Drive North using WASD to leave 4.2u base cleanly and emit glossy trail
+        await holdKey(page, 'KeyW', 750);
         const trailQA = await getQA(page);
         const movedDist = Math.hypot(
             (trailQA?.player?.x ?? 0) - initialPos.x,
@@ -235,7 +277,7 @@ async function run() {
         const pctAfterLoop1 = captureQA?.player?.territoryPercent ?? 0;
         recordCheck(
             'Territory loop capture increases % & updates leaderboard',
-            Boolean(captureQA?.player?.alive) && pctAfterLoop1 > initialPct + 0.5,
+            Boolean(captureQA?.player?.alive) && pctAfterLoop1 > initialPct + 0.15,
             `before=${initialPct}%, after=${pctAfterLoop1}%, outside=${captureQA?.player?.outside}, lbTop=${JSON.stringify(captureQA?.leaderboard?.[0])}`
         );
 
@@ -274,25 +316,34 @@ async function run() {
         await page.screenshot({ path: path.join(SHOTS_DIR, '06_desktop_expanded_territory.png') });
         report.screenshots.push('06_desktop_expanded_territory.png');
 
-        // Switch to Orange fruit skin & play alongside AI bots
-        await page.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('orange'));
+        // Switch to newly added multi-material Pineapple GLB & play alongside AI bots
+        await page.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('pineapple'));
         await page.waitForTimeout(500);
         await holdKey(page, 'ArrowRight', 950);
         await holdKey(page, 'ArrowDown', 850);
         await holdKey(page, 'ArrowLeft', 950);
-        const orangeQA = await getQA(page);
+        const pineappleQA = await getQA(page);
         recordCheck(
-            'Orange GLB skin & Arrow-key controls + AI bots',
-            orangeQA?.selectedFruit === 'orange' && (orangeQA?.aliveBots ?? 0) >= 3,
-            `fruit=${orangeQA?.selectedFruit}, aliveBots=${orangeQA?.aliveBots}, playerPct=${orangeQA?.player?.territoryPercent}%, fps=${orangeQA?.fps}`
+            'New Pineapple GLB skin & Arrow-key controls + AI bots',
+            pineappleQA?.selectedFruit === 'pineapple' &&
+                pineappleQA?.activePlayerFruit === 'pineapple' &&
+                (pineappleQA?.aliveBots ?? 0) >= 3,
+            `fruit=${pineappleQA?.activePlayerFruit}, bots=[${(pineappleQA?.activeBotFruits || []).join(',')}], playerPct=${pineappleQA?.player?.territoryPercent}%, fps=${pineappleQA?.fps}`
         );
-        await page.screenshot({ path: path.join(SHOTS_DIR, '07_desktop_orange_and_bots.png') });
-        report.screenshots.push('07_desktop_orange_and_bots.png');
+        await page.screenshot({ path: path.join(SHOTS_DIR, '07_desktop_pineapple_and_bots.png') });
+        report.screenshots.push('07_desktop_pineapple_and_bots.png');
+
+        // Also render wide Watermelon GLB turned toward camera to verify vertex-color face & auto-normalized fit
+        await page.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('watermelon'));
+        await page.waitForTimeout(250);
+        await holdKey(page, 'KeyS', 350);
+        await page.screenshot({ path: path.join(SHOTS_DIR, '07b_desktop_watermelon_fit.png') });
+        report.screenshots.push('07b_desktop_watermelon_fit.png');
 
         // Trigger self-trail combat elimination naturally (exit far North -> sharp tight box back across own trail)
         await page.evaluate(() => window.__FRUIT_IO_QA__.actions.startMatch('strawberry'));
         await page.waitForTimeout(250);
-        await holdKey(page, 'KeyW', 1100);
+        await holdKey(page, 'KeyW', 1300);
         await holdKey(page, 'KeyD', 420);
         await holdKey(page, 'KeyS', 460);
         await holdKey(page, 'KeyA', 900);
@@ -329,7 +380,7 @@ async function run() {
         }
         recordCheck(
             'Restart button resets match cleanly',
-            restartQA?.phase === 'PLAYING' && Boolean(restartQA?.player?.alive) && (restartQA?.player?.territoryPercent ?? 0) > 0.5,
+            restartQA?.phase === 'PLAYING' && Boolean(restartQA?.player?.alive) && (restartQA?.player?.territoryPercent ?? 0) > 0.3,
             `phase=${restartQA?.phase}, alive=${restartQA?.player?.alive}, pct=${restartQA?.player?.territoryPercent}%, kills=${restartQA?.player?.kills}`
         );
         await page.screenshot({ path: path.join(SHOTS_DIR, '09_desktop_after_restart.png') });
@@ -361,7 +412,7 @@ async function run() {
         await mPage.screenshot({ path: path.join(SHOTS_DIR, '10_mobile_start_screen.png') });
         report.screenshots.push('10_mobile_start_screen.png');
 
-        // Tap PLAY NOW button on mobile portrait (440 logical width -> scale = 390/440 = 0.886)
+        // Tap PLAY NOW button on mobile portrait (440 logical width -> scale = 390/440 = 0.886, y = -130)
         const mBox = await mPage.locator('#GameCanvas').boundingBox();
         const mCx = mBox ? mBox.x + mBox.width * 0.5 : 195;
         const mCy = mBox ? mBox.y + mBox.height * 0.5 : 422;
@@ -369,7 +420,7 @@ async function run() {
         const cdp = await mobileCtx.newCDPSession(mPage);
         await cdp.send('Input.dispatchTouchEvent', {
             type: 'touchStart',
-            touchPoints: [{ x: mCx, y: mCy + 88 * mScale, id: 1 }],
+            touchPoints: [{ x: mCx, y: mCy + 130 * mScale, id: 1 }],
         });
         await mPage.waitForTimeout(60);
         await cdp.send('Input.dispatchTouchEvent', {

@@ -1,3 +1,11 @@
+import {
+    RANDOM_FRUIT_ID,
+    buildFruitCatalog,
+    createDynamicFruitTheme,
+    formatFruitDisplayName,
+    normalizeFruitId,
+    resolveFruitNameFromAsset,
+} from '../assets/scripts/config/FruitCatalog';
 import { GameConfig } from '../assets/scripts/config/GameConfig';
 import { TerritoryGrid, CELL_EMPTY, CELL_OUTSIDE } from '../assets/scripts/core/TerritoryGrid';
 import { CombatResolver } from '../assets/scripts/core/CombatResolver';
@@ -191,6 +199,120 @@ test('8. 30-second live simulation with 5 AI bots runs smoothly with captures an
     }
     const lb = sim.getLeaderboard(5);
     assert.ok(lb.length >= 1 && lb[0].percent > 0);
+});
+
+test('9. Dynamic catalog normalizes filenames, uses curated 10 fruits, and synthesizes zero-code themes', () => {
+    assert.equal(normalizeFruitId('Orange_opt.prefab'), 'orange');
+    assert.equal(normalizeFruitId('DragonFruit_opt.glb'), 'dragon_fruit');
+    assert.equal(formatFruitDisplayName('dragon_fruit'), 'Dragon Fruit');
+
+    const catalog = buildFruitCatalog(['Apple.prefab', 'Orange_opt.prefab', 'DragonFruit.glb', 'random', '']);
+    assert.equal(catalog.length, 3, `Expected 3 deduplicated fruit themes, got ${catalog.length}`);
+    assert.equal(catalog[0].id, 'apple');
+    assert.equal(catalog[0].hexCss, '#E63946', 'Curated Apple color must be preserved');
+    assert.equal(catalog[1].id, 'dragon_fruit');
+    assert.equal(catalog[1].displayName, 'Dragon Fruit');
+    assert.ok(/^#[0-9A-F]{6}$/.test(catalog[1].hexCss), `Dynamic theme hex must be valid: ${catalog[1].hexCss}`);
+    assert.equal(catalog[2].id, 'orange');
+
+    // Editor Preview regression check: library Prefab._name is empty '', while path or data.name holds the fruit name
+    assert.equal(normalizeFruitId(resolveFruitNameFromAsset('models/Grape/Grape', '', 'Grape')), 'grape');
+    assert.equal(normalizeFruitId(resolveFruitNameFromAsset(undefined, '', 'Grape')), 'grape');
+    assert.equal(resolveFruitNameFromAsset('models/Mango/Scene', '', 'Scene'), 'Mango');
+    assert.equal(normalizeFruitId(resolveFruitNameFromAsset('models/Orange_opt/Orange_opt', '', 'Orange_opt')), 'orange');
+
+    // Deterministic synthesis for identical model ids
+    const mangoA = createDynamicFruitTheme('Mango_opt');
+    const mangoB = createDynamicFruitTheme('mango');
+    assert.equal(mangoA.hexCss, mangoB.hexCss, 'Zero-code theme generation must be deterministic');
+    assert.equal(mangoA.patternType, mangoB.patternType);
+});
+
+test('10. Random match selection yields 6 unique fruits and varies player fruit on restart', () => {
+    const sim = new GameSimulation(GameConfig, new SeededRandom(2026));
+    const full10 = buildFruitCatalog([
+        'apple',
+        'blueberry',
+        'grape',
+        'lemon',
+        'orange',
+        'peach',
+        'pear',
+        'pineapple',
+        'strawberry',
+        'watermelon',
+    ]);
+    sim.setAvailableThemes(full10);
+
+    const expectedUnique = Math.min(full10.length, GameConfig.BOT_COUNT + 1);
+    sim.startMatch(RANDOM_FRUIT_ID, 'You');
+    const firstPlayerFruit = sim.player!.theme.id;
+    const match1Ids = sim.contestants.map((c) => c.theme.id);
+    assert.equal(
+        new Set(match1Ids).size,
+        expectedUnique,
+        `All ${expectedUnique} contestants must have unique fruits, got ${match1Ids.join(',')}`
+    );
+
+    // Restarting in random mode must pick a different player fruit back-to-back
+    sim.startMatch(RANDOM_FRUIT_ID, 'You');
+    const secondPlayerFruit = sim.player!.theme.id;
+    assert.ok(
+        secondPlayerFruit !== firstPlayerFruit,
+        `Random restart should avoid repeating ${firstPlayerFruit} back-to-back`
+    );
+    const match2Ids = sim.contestants.map((c) => c.theme.id);
+    assert.equal(new Set(match2Ids).size, expectedUnique, `All ${expectedUnique} contestants on match 2 must be unique`);
+});
+
+test('11. Eliminated bot respawns with an unused fruit theme and increments visualVersion', () => {
+    const sim = new GameSimulation(GameConfig, new SeededRandom(1234));
+    sim.startMatch('strawberry', 'You');
+    const victim = sim.contestants.find((c) => c.isBot)!;
+    const oldThemeId = victim.theme.id;
+    const oldVersion = victim.visualVersion;
+
+    const otherAliveThemesBefore = new Set(
+        sim.contestants.filter((c) => c.alive && c.id !== victim.id).map((c) => c.theme.id)
+    );
+
+    sim.eliminateContestant(victim, sim.player, 'Test elimination');
+    assert.equal(victim.alive, false);
+
+    // Advance past BOT_RESPAWN_DELAY (3.5s) in 0.05s steps
+    const stepsNeeded = Math.ceil((GameConfig.BOT_RESPAWN_DELAY + 0.25) / 0.05);
+    for (let i = 0; i < stepsNeeded && !victim.alive; i++) {
+        sim.step(0.05);
+    }
+
+    assert.equal(victim.alive, true, 'Bot must respawn after BOT_RESPAWN_DELAY');
+    assert.ok(victim.theme.id !== oldThemeId, `Respawned bot should switch off ${oldThemeId}, got ${victim.theme.id}`);
+    assert.ok(
+        !otherAliveThemesBefore.has(victim.theme.id),
+        `Respawned bot should pick an unused fruit when pool has spare models, got ${victim.theme.id}`
+    );
+    assert.equal(victim.visualVersion, oldVersion + 1, 'visualVersion must increment on theme change');
+});
+
+test('12. Small model pools (1 or 2 models) work cleanly without crashes or undefined themes', () => {
+    const sim = new GameSimulation(GameConfig, new SeededRandom(77));
+    const singlePool = buildFruitCatalog(['Mango.glb']);
+    assert.equal(singlePool.length, 1);
+    sim.setAvailableThemes(singlePool);
+    sim.startMatch(RANDOM_FRUIT_ID, 'You');
+
+    assert.equal(sim.player!.theme.id, 'mango');
+    assert.equal(sim.contestants.length, GameConfig.BOT_COUNT + 1);
+    for (const c of sim.contestants) {
+        assert.equal(c.theme.id, 'mango');
+    }
+
+    // Respawn on 1-model pool should not crash
+    const bot = sim.contestants.find((c) => c.isBot)!;
+    sim.eliminateContestant(bot, sim.player, 'Test');
+    for (let i = 0; i < 85 && !bot.alive; i++) sim.step(0.05);
+    assert.equal(bot.alive, true);
+    assert.equal(bot.theme.id, 'mango');
 });
 
 console.log(`\nALL ${passed}/${passed} CORE SIMULATION TESTS PASSED!`);
