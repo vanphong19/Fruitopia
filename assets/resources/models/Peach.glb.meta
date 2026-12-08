@@ -270,8 +270,8 @@
         "wrapModeT": "repeat",
         "minfilter": "linear",
         "magfilter": "linear",
-        "mipfilter": "none",
-        "anisotropy": 0,
+        "mipfilter": "linear",
+        "anisotropy": 4,
         "isUuid": true,
         "imageUuidOrDatabaseUri": "b79ed875-7071-4a9a-8e48-3a08f426a285@40586"
       },

@@ -17,6 +17,7 @@ import {
 import { FruitTheme } from '../config/FruitCatalog';
 import { ContestantState } from '../core/GameSimulation';
 import { normalizeAngle, shortestAngleDelta } from '../core/MathUtils';
+import { CameraCullBounds } from './CameraFollowController';
 
 interface ModelFitMetrics {
     scale: number;
@@ -109,9 +110,7 @@ export class FruitCharacterView {
 
         this._sharedShadowMesh = this._createDiskMesh(0.74, 16, 0.025);
         this._sharedChevronMesh = this._createChevronMesh(0.04);
-        this._sharedCrownMesh = utils.MeshUtils.createMesh(
-            primitives.cone(0.28, 0.38, { radialSegments: 5 })
-        );
+        this._sharedCrownMesh = this._createRoyalCrownMesh();
         this._sharedFallbackMesh = utils.MeshUtils.createMesh(primitives.sphere(0.74, { segments: 14 }));
         this._sharedAuraRingMesh = this._createRingMesh(0.78, 1.06, 20, 0.055);
         this._sharedShieldMesh = utils.MeshUtils.createMesh(primitives.sphere(1.06, { segments: 14 }));
@@ -186,6 +185,31 @@ export class FruitCharacterView {
         });
     }
 
+    /**
+     * Incrementally registers a progressively loaded GLB prefab and upgrades any active fallback slots.
+     */
+    public addPrefab(id: string, prefab: Prefab): void {
+        if (!id || !prefab) return;
+        this._prefabs.set(id, prefab);
+        const existingCompiled = this._compiledModels.get(id);
+        if (existingCompiled) {
+            for (const m of existingCompiled.ownedMeshes) m.destroy();
+            this._compiledModels.delete(id);
+        }
+        // Destroy active slots using this fruit so they upgrade smoothly to the real GLB on next sync()
+        const toUpgrade: number[] = [];
+        this._slots.forEach((slot, cid) => {
+            if (slot.themeId === id) toUpgrade.push(cid);
+        });
+        for (const cid of toUpgrade) {
+            const s = this._slots.get(cid);
+            if (s) {
+                this._destroySlot(s);
+                this._slots.delete(cid);
+            }
+        }
+    }
+
     public get loadedModelCount(): number {
         return this._prefabs.size;
     }
@@ -207,10 +231,14 @@ export class FruitCharacterView {
         dt: number,
         camTargetX?: number,
         camTargetZ?: number,
-        renderAlpha: number = 1.0
+        renderAlpha: number = 1.0,
+        cullBounds?: CameraCullBounds
     ): void {
         const a = renderAlpha < 0 ? 0 : renderAlpha > 1 ? 1 : renderAlpha;
         const useCull = camTargetX !== undefined && camTargetZ !== undefined;
+        const halfX = cullBounds ? cullBounds.halfX : CULL_HALF_X;
+        const northZ = cullBounds ? cullBounds.northZ : CULL_NORTH_Z;
+        const southZ = cullBounds ? cullBounds.southZ : CULL_SOUTH_Z;
         const seen = this._seenIds;
         seen.clear();
 
@@ -243,7 +271,7 @@ export class FruitCharacterView {
             if (useCull && c.isBot) {
                 const dx = rx - camTargetX!;
                 const dz = rz - camTargetZ!;
-                if (Math.abs(dx) > CULL_HALF_X || dz < CULL_NORTH_Z || dz > CULL_SOUTH_Z) {
+                if (Math.abs(dx) > halfX || dz < northZ || dz > southZ) {
                     if (slot.root.active) slot.root.active = false;
                     continue;
                 }
@@ -692,9 +720,9 @@ export class FruitCharacterView {
         shieldBubbleNode.active = false;
         root.addChild(shieldBubbleNode);
 
-        // 7. Team Squad indicator halo
+        // 7. Team Squad indicator halo (y = 0.032 prevents ground Z-fighting)
         const teamRingNode = new Node('TeamRing');
-        teamRingNode.setPosition(0, 0.02, 0);
+        teamRingNode.setPosition(0, 0.032, 0);
         teamRingNode.setScale(0.92, 1, 0.92);
         const teamMr = teamRingNode.addComponent(MeshRenderer);
         teamMr.mesh = this._sharedAuraRingMesh;
@@ -915,6 +943,61 @@ export class FruitCharacterView {
             0, 3, 1,
             0, 2, 3,
         ];
+        return utils.MeshUtils.createMesh({
+            positions,
+            normals,
+            uvs,
+            indices,
+            primitiveMode: gfx.PrimitiveMode.TRIANGLE_LIST,
+        });
+    }
+
+    /**
+     * Procedural 5-point royal golden crown mesh (band + 5 flared prongs) replacing the plain cone.
+     */
+    private _createRoyalCrownMesh(): Mesh {
+        const prongs = 5;
+        const segs = prongs * 2; // alternating peak & valley around circumference
+        const rBot = 0.25;
+        const rValley = 0.29;
+        const rPeak = 0.34;
+        const yBot = 0.0;
+        const yValley = 0.16;
+        const yPeak = 0.38;
+
+        const positions: number[] = [];
+        const normals: number[] = [];
+        const uvs: number[] = [];
+        const indices: number[] = [];
+
+        for (let i = 0; i <= segs; i++) {
+            const ang = (i / segs) * Math.PI * 2;
+            const cs = Math.cos(ang);
+            const sn = Math.sin(ang);
+            const isPeak = i % 2 === 0;
+            const rTop = isPeak ? rPeak : rValley;
+            const yTop = isPeak ? yPeak : yValley;
+
+            // Outer bottom & top ring vertices
+            positions.push(cs * rBot, yBot, sn * rBot);
+            normals.push(cs, 0.2, sn);
+            uvs.push(i / segs, 0);
+
+            positions.push(cs * rTop, yTop, sn * rTop);
+            normals.push(cs, 0.4, sn);
+            uvs.push(i / segs, 1);
+        }
+
+        // Outer faces + inner back faces (so hollow crown interior renders cleanly from tilted camera)
+        for (let i = 0; i < segs; i++) {
+            const a = i * 2;
+            const b = a + 1;
+            const c = a + 2;
+            const d = a + 3;
+            indices.push(a, c, b, b, c, d);
+            indices.push(a, b, c, b, d, c);
+        }
+
         return utils.MeshUtils.createMesh({
             positions,
             normals,

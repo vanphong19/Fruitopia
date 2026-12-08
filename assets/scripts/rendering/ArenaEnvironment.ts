@@ -251,8 +251,9 @@ export class ArenaEnvironment {
             const b = a + 1;
             const c = a + 2;
             const d = a + 3;
-            indices.push(a, b, c);
-            indices.push(b, d, c);
+            // Outward-facing CCW winding so the extruded island cliff skirt faces camera cleanly
+            indices.push(a, c, b);
+            indices.push(b, c, d);
         }
 
         return utils.MeshUtils.createMesh({

@@ -45,6 +45,7 @@ import {
 import { InputController } from './input/InputController';
 import { ArenaEnvironment } from './rendering/ArenaEnvironment';
 import { CameraFollowController } from './rendering/CameraFollowController';
+import { FruitAssetLoader } from './rendering/FruitAssetLoader';
 import { FruitCharacterView } from './rendering/FruitCharacterView';
 import { FruitPreviewStage } from './rendering/FruitPreviewStage';
 import { OrbRenderer } from './rendering/OrbRenderer';
@@ -140,6 +141,7 @@ export class GameBootstrap extends Component {
     private _trailRenderer!: TrailRenderer;
     private _orbRenderer!: OrbRenderer;
     private _characterView!: FruitCharacterView;
+    private _assetLoader: FruitAssetLoader | null = null;
     private _previewStage!: FruitPreviewStage;
     private _cameraCtrl!: CameraFollowController;
     private _vfx!: VfxManager;
@@ -508,49 +510,39 @@ export class GameBootstrap extends Component {
     }
 
     private _loadFruitModels(mainCam: Camera, canvasNode: Node): void {
-        const pathByUuid = new Map<string, string>();
-        const dirInfos = resources.getDirWithPath('models', Prefab);
-        for (let i = 0; i < dirInfos.length; i++) {
-            const info = dirInfos[i];
-            if (info && info.uuid && info.path) {
-                pathByUuid.set(info.uuid, info.path);
+        const loader = new FruitAssetLoader();
+        this._assetLoader = loader;
+
+        const priorityIds: string[] = [];
+        if (this._selectedFruitId && this._selectedFruitId !== RANDOM_FRUIT_ID) {
+            priorityIds.push(this._selectedFruitId);
+        }
+        const unlockedStarters = this._store.getUnlockedFruitIds(['orange', 'strawberry', 'apple', 'lemon']);
+        for (const id of unlockedStarters) {
+            if (priorityIds.length < 4 && !priorityIds.includes(id)) {
+                priorityIds.push(id);
             }
         }
 
-        resources.loadDir(
-            'models',
-            Prefab,
-            (finished, total) => {
+        loader.startProgressiveLoad(priorityIds, {
+            onProgress: (finished, total) => {
                 if (!this.isValid || !this._splash) return;
                 const frac = total > 0 ? Math.min(1, finished / total) : 0.5;
                 this._splash.setProgress(0.14 + frac * 0.72, 'LOADING FRUITS...');
             },
-            (err, prefabs) => {
+            onModelLoaded: (id, prefab) => {
+                if (!this.isValid || !this._worldBuilt) return;
+                this._characterView.addPrefab(id, prefab);
+                if (this._previewStage) {
+                    this._previewStage.invalidateFruitCache(id);
+                }
+                this._publishQA(true);
+            },
+            onPriorityReady: (discoveredIds, loadedPrefabs) => {
                 if (!this.isValid || !this._worldRoot || !this._worldRoot.isValid) return;
 
                 if (this._splash) {
                     this._splash.setProgress(0.9, 'PREPARING ARENA...');
-                }
-
-                const prefabMap = new Map<string, Prefab>();
-                const isOptMap = new Map<string, boolean>();
-
-                if (!err && prefabs && prefabs.length > 0) {
-                    for (let i = 0; i < prefabs.length; i++) {
-                        const p = prefabs[i];
-                        const rawName = resolveFruitNameFromAsset(
-                            pathByUuid.get(p.uuid),
-                            p.name,
-                            p.data ? p.data.name : ''
-                        );
-                        const id = normalizeFruitId(rawName);
-                        if (!id || id === RANDOM_FRUIT_ID) continue;
-                        const isOpt = /[-_\s]opt$/i.test(rawName.replace(/\.prefab$/i, ''));
-                        if (!prefabMap.has(id) || (isOpt && !isOptMap.get(id))) {
-                            prefabMap.set(id, p);
-                            isOptMap.set(id, isOpt);
-                        }
-                    }
                 }
 
                 // Build 3D World, Renderers & Paper.io 2 HUD
@@ -575,8 +567,8 @@ export class GameBootstrap extends Component {
 
                 this._enforceUILayerOrder();
 
-                this._catalog = buildFruitCatalog(Array.from(prefabMap.keys()));
-                this._characterView.setPrefabMap(prefabMap);
+                this._catalog = buildFruitCatalog(discoveredIds.length > 0 ? discoveredIds : Array.from(loadedPrefabs.keys()));
+                this._characterView.setPrefabMap(loadedPrefabs);
                 this._previewStage = new FruitPreviewStage(this._worldRoot, this._characterView);
                 this._previewStage.setCatalog(this._catalog);
                 this._previewStage.setSelectedFruit(this._selectedFruitId);
@@ -589,8 +581,13 @@ export class GameBootstrap extends Component {
                 this._syncAvailableFruitsToMenu();
                 this._applyResponsiveResolution();
                 this._finishStartup();
-            }
-        );
+            },
+            onAllComplete: () => {
+                if (this.isValid) {
+                    this._publishQA(true);
+                }
+            },
+        });
     }
 
     private _enforceUILayerOrder(): void {
@@ -715,6 +712,9 @@ export class GameBootstrap extends Component {
             this._selectedFruitId = RANDOM_FRUIT_ID;
         }
         this._menus.setAvailableFruits(list, this._selectedFruitId);
+        if (this._previewStage) {
+            this._previewStage.setUnlockedCatalog(list);
+        }
     }
 
     private _syncHomeHubUI(): void {
@@ -1058,7 +1058,8 @@ export class GameBootstrap extends Component {
         this._cameraCtrl.update(this._sim, frameDt, renderAlpha);
         const camX = this._cameraCtrl.targetX;
         const camZ = this._cameraCtrl.targetZ;
-        this._vfx.setCameraFocus(camX, camZ);
+        const cull = this._cameraCtrl.cullBounds;
+        this._vfx.setCameraFocus(camX, camZ, cull);
 
         // 4. Emit rhythmic Wall-Boost turbo sparks when player is surfing along the arena rim
         const player = this._sim.player;
@@ -1075,11 +1076,11 @@ export class GameBootstrap extends Component {
         // 5. Handle emitted gameplay events (VFX, Audio, Haptics, Revive Offer, Progression, Unlocks)
         this._processSimEvents();
 
-        // 6. Sync all 3D visual renderers with renderAlpha interpolation & frustum culling
-        this._territoryRenderer.rebuildIfDirty(this._sim.grid, this._sim.contestants, frameDt);
-        this._trailRenderer.sync(this._sim.contestants, camX, camZ, renderAlpha);
-        this._orbRenderer.sync(this._sim.orbs, frameDt, camX, camZ);
-        this._characterView.sync(this._sim.contestants, this._sim.getLeaderId(), frameDt, camX, camZ, renderAlpha);
+        // 6. Sync all 3D visual renderers with renderAlpha interpolation & dynamic frustum culling
+        this._territoryRenderer.rebuildIfDirty(this._sim.grid, this._sim.contestants, frameDt, this._sim.orbs);
+        this._trailRenderer.sync(this._sim.contestants, camX, camZ, renderAlpha, cull);
+        this._orbRenderer.sync(this._sim.orbs, frameDt, camX, camZ, cull);
+        this._characterView.sync(this._sim.contestants, this._sim.getLeaderId(), frameDt, camX, camZ, renderAlpha, cull);
         this._vfx.update(frameDt);
         if (this._previewStage) {
             this._previewStage.update(frameDt);
@@ -1488,6 +1489,10 @@ export class GameBootstrap extends Component {
         if (this._hud) this._hud.destroy();
         if (this._menus) this._menus.destroy();
         if (this._vfx) this._vfx.destroy();
+        if (this._assetLoader) {
+            this._assetLoader.destroy();
+            this._assetLoader = null;
+        }
         if (this._previewStage) this._previewStage.destroy();
         if (this._characterView) this._characterView.destroy();
         if (this._orbRenderer) this._orbRenderer.destroy();

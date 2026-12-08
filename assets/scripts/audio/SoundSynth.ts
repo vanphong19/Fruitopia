@@ -58,7 +58,8 @@ export class SoundSynth {
             this._bgmSource.loop = true;
             this._bgmSource.volume = SoundSynth.BGM_VOLUME;
 
-            this._preloadClips();
+            // Defer audio clip preloading slightly so frame-0 scene & priority GLB loading never contend with WAV decoding
+            this._schedule(() => this._preloadClips(), 450);
         }
 
         game.on(Game.EVENT_HIDE, this._onAppHide, this);

@@ -12,10 +12,10 @@ interface CachedPreviewEntry {
 
 /**
  * Isolated off-screen 3D turntable stage rendering the currently selected fruit into a transparent
- * 256x256 RenderTexture displayed inside the Start Menu showcase medallion.
- * - Specific fruit: smoothly spins & bobs the exact GLB model (including any future dropped-in GLB)
- * - RANDOM mode: cycles smoothly across all discovered fruits every ~1.35s like a live showcase
- * - Automatically disables its camera during gameplay for zero runtime GPU overhead
+ * 256x256 RenderTexture displayed inside the Home Hub, Heroes Modal, and Unlock Showcase.
+ * - Specific fruit: smoothly spins & bobs the exact GLB model (supports inspecting locked heroes in Heroes Modal)
+ * - RANDOM mode: cycles strictly across `unlockedCatalog` (so turntable matches real spawn pool)
+ * - Supports progressive GLB refresh via `invalidateFruitCache(fruitId)` when background assets finish loading
  */
 export class FruitPreviewStage {
     public readonly root: Node;
@@ -27,6 +27,7 @@ export class FruitPreviewStage {
     private readonly _cache: Map<string, CachedPreviewEntry> = new Map();
 
     private _catalog: FruitTheme[] = [];
+    private _unlockedCatalog: FruitTheme[] = [];
     private _selectedId: string = RANDOM_FRUIT_ID;
     private _displayedId: string | null = null;
     private _active: boolean = false;
@@ -42,7 +43,6 @@ export class FruitPreviewStage {
 
         this.root = new Node('FruitPreviewStage');
         this.root.layer = PREVIEW_LAYER;
-        // Keep stage far below the playable tabletop so lights illuminate it while staying completely separated
         this.root.setPosition(0, -180, 0);
         parent.addChild(this.root);
 
@@ -77,9 +77,39 @@ export class FruitPreviewStage {
     public setCatalog(catalog: readonly FruitTheme[]): void {
         this._clearCache();
         this._catalog = catalog.slice();
+        if (this._unlockedCatalog.length === 0) {
+            this._unlockedCatalog = this._catalog.slice();
+        }
         this._randomCycleIndex = 0;
         this._randomCycleTimer = 0;
         this._applySelection();
+    }
+
+    /**
+     * Restricts RANDOM turntable cycling strictly to unlocked player heroes while keeping full `_catalog`
+     * available when inspecting locked fruits in Heroes Modal or Unlock Showcase.
+     */
+    public setUnlockedCatalog(unlockedThemes: readonly FruitTheme[]): void {
+        this._unlockedCatalog = unlockedThemes.length > 0 ? unlockedThemes.slice() : this._catalog.slice();
+        this._randomCycleIndex = 0;
+        if (this._selectedId === RANDOM_FRUIT_ID) {
+            this._applySelection();
+        }
+    }
+
+    /**
+     * Evicts a cached fallback preview mesh when its background GLB prefab finishes loading progressively.
+     */
+    public invalidateFruitCache(fruitId: string): void {
+        const entry = this._cache.get(fruitId);
+        if (!entry) return;
+        for (const m of entry.ownedMaterials) m.destroy();
+        if (entry.node.isValid) entry.node.destroy();
+        this._cache.delete(fruitId);
+        if (this._displayedId === fruitId) {
+            this._displayedId = null;
+            this._applySelection();
+        }
     }
 
     public setSelectedFruit(selectedId: string): void {
@@ -97,13 +127,13 @@ export class FruitPreviewStage {
     public update(dt: number): void {
         if (!this._active || this._catalog.length === 0) return;
 
-        // In RANDOM mode, smoothly cycle live preview across all available fruits
-        if (this._selectedId === RANDOM_FRUIT_ID && this._catalog.length > 1) {
+        const randomPool = this._unlockedCatalog.length > 0 ? this._unlockedCatalog : this._catalog;
+        if (this._selectedId === RANDOM_FRUIT_ID && randomPool.length > 1) {
             this._randomCycleTimer += dt;
             if (this._randomCycleTimer >= 1.35) {
                 this._randomCycleTimer = 0;
-                this._randomCycleIndex = (this._randomCycleIndex + 1) % this._catalog.length;
-                this._showTheme(this._catalog[this._randomCycleIndex], true);
+                this._randomCycleIndex = (this._randomCycleIndex + 1) % randomPool.length;
+                this._showTheme(randomPool[this._randomCycleIndex], true);
             }
         }
 
@@ -113,9 +143,9 @@ export class FruitPreviewStage {
         if (this._popProgress < 1) {
             this._popProgress = Math.min(1, this._popProgress + dt / 0.18);
         }
-        // Subtle elastic overshoot pop when switching fruits
         const t = this._popProgress;
-        const popScale = t < 1 ? 0.78 + (1 - (1 - t) * (1 - t)) * 0.28 - (t > 0.65 ? (t - 0.65) * 0.17 : 0) : 1.0;
+        const popScale =
+            t < 1 ? 0.78 + (1 - (1 - t) * (1 - t)) * 0.28 - (t > 0.65 ? (t - 0.65) * 0.17 : 0) : 1.0;
 
         const bobY = Math.sin(this._bobTime * 3.1) * 0.065;
         this._turntable.setPosition(0, bobY, 0);
@@ -127,7 +157,8 @@ export class FruitPreviewStage {
         if (this._catalog.length === 0) return;
 
         if (this._selectedId === RANDOM_FRUIT_ID) {
-            const theme = this._catalog[this._randomCycleIndex % this._catalog.length];
+            const pool = this._unlockedCatalog.length > 0 ? this._unlockedCatalog : this._catalog;
+            const theme = pool[this._randomCycleIndex % pool.length];
             this._showTheme(theme, true);
             return;
         }
@@ -141,7 +172,6 @@ export class FruitPreviewStage {
 
         let entry = this._cache.get(theme.id);
         if (!entry) {
-            // Keep preview medallion large & showcase-sized while in-arena characters are slightly more compact
             const fitted = this._characterView.createFittedFruitNode(theme, 1.28);
             this._setLayerRecursive(fitted.node, PREVIEW_LAYER);
             this._turntable.addChild(fitted.node);
@@ -156,7 +186,6 @@ export class FruitPreviewStage {
             this._displayedId = theme.id;
             this._popProgress = 0;
             if (!keepSpin) {
-                // Start facing slightly toward the viewer (+Z face) so face & details read instantly
                 this._yawDeg = 16;
             }
         }

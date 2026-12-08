@@ -2,7 +2,7 @@ import { Color, Material, Mesh, MeshRenderer, Node, Texture2D, director, gfx, ut
 import { ArenaShapeId, getArenaShapeMeta, sampleArenaBoundaryPoints } from '../config/ArenaShapes';
 import { TerritoryPatternType } from '../config/FruitCatalog';
 import { IGameConfig } from '../config/GameConfig';
-import { ContestantState } from '../core/GameSimulation';
+import { ArenaOrb, ContestantState } from '../core/GameSimulation';
 import { CELL_EMPTY, CELL_OUTSIDE, TerritoryGrid } from '../core/TerritoryGrid';
 
 const PATTERN_TILE = 24;
@@ -47,10 +47,18 @@ function blendRGBA32(dst32: number, src32: number, alpha255: number): number {
 }
 
 const FALLBACK_TERRITORY_32 = packRGBA32(255, 200, 100, 255);
+const GRID_LINE_32 = packRGBA32(226, 244, 240, 255);
+const FLOOR_FILL_32 = packRGBA32(244, 253, 250, 255);
+const BOOST_LINE_32 = packRGBA32(198, 238, 248, 255);
+const BOOST_FILL_32 = packRGBA32(220, 248, 255, 255);
 const MINI_OUTSIDE_32 = packRGBA32(20, 35, 55, 0);
 const MINI_EMPTY_32 = packRGBA32(242, 252, 250, 232);
 const MINI_BORDER_32 = packRGBA32(58, 128, 224, 240);
 const MINI_FALLBACK_32 = packRGBA32(255, 255, 255, 255);
+const MINI_ORB_SPEED_32 = packRGBA32(255, 158, 18, 255);
+const MINI_ORB_SHIELD_32 = packRGBA32(36, 212, 255, 255);
+const MINI_ORB_FREEZE_32 = packRGBA32(158, 92, 255, 255);
+const MINI_ORB_COIN_32 = packRGBA32(255, 214, 32, 255);
 
 /**
  * Paper.io 2-grade Territory Renderer:
@@ -70,8 +78,6 @@ export class TerritoryRenderer {
     private readonly _miniSize: number;
     private _rgba!: Uint8Array;
     private _rgba32!: Uint32Array;
-    private _baseFloor32!: Uint32Array;
-    private _wallBoostFloor32!: Uint32Array;
     private readonly _miniRgba: Uint8Array;
     private readonly _miniRgba32: Uint32Array;
     private _ownerSample!: Uint8Array;
@@ -203,28 +209,11 @@ export class TerritoryRenderer {
         const G = this._config.GRID_SIZE;
         this._rgba = new Uint8Array(T * T * 4);
         this._rgba32 = new Uint32Array(this._rgba.buffer);
-        this._baseFloor32 = new Uint32Array(T * T);
-        this._wallBoostFloor32 = new Uint32Array(T * T);
         this._ownerSample = new Uint8Array(T * T);
         this._edgeCov = new Uint8Array(T * T);
         this._colBevelOwner = new Uint8Array(T);
         this._colBevelRem = new Uint8Array(T);
         this._hasFullUploaded = false;
-
-        // Clean Paper.io 2 bright mint-white cutting board + subtle luminous aqua coastal wall-boost lane
-        const gridLine32 = packRGBA32(226, 244, 240, 255);
-        const floorFill32 = packRGBA32(244, 253, 250, 255);
-        const boostLine32 = packRGBA32(198, 238, 248, 255);
-        const boostFill32 = packRGBA32(220, 248, 255, 255);
-        for (let py = 0; py < T; py++) {
-            const isGridY = (py & 15) === 0;
-            const row = py * T;
-            for (let px = 0; px < T; px++) {
-                const isGrid = isGridY || (px & 15) === 0;
-                this._baseFloor32[row + px] = isGrid ? gridLine32 : floorFill32;
-                this._wallBoostFloor32[row + px] = isGrid ? boostLine32 : boostFill32;
-            }
-        }
 
         // Precompute bilinear pixel-to-grid coordinates
         this._pxG0 = new Uint16Array(T);
@@ -287,7 +276,8 @@ export class TerritoryRenderer {
     public rebuildIfDirty(
         grid: TerritoryGrid,
         contestants: readonly ContestantState[],
-        dt: number = 1.0
+        dt: number = 1.0,
+        orbs?: readonly ArenaOrb[]
     ): void {
         if (this._minimapCooldown > 0) {
             this._minimapCooldown -= dt;
@@ -313,8 +303,8 @@ export class TerritoryRenderer {
             this._minimapDirty = true;
         }
 
-        if (this._minimapDirty && this._minimapCooldown <= 0) {
-            this._rasterizeMinimap(grid);
+        if (this._minimapCooldown <= 0 && (this._minimapDirty || (orbs && orbs.length > 0))) {
+            this._rasterizeMinimap(grid, orbs);
             this._minimapDirty = false;
             this._minimapCooldown = MINIMAP_UPDATE_INTERVAL_SEC;
         }
@@ -336,8 +326,6 @@ export class TerritoryRenderer {
         const sample = this._ownerSample;
         const edgeCov = this._edgeCov;
         const rgba32 = this._rgba32;
-        const baseFloor32 = this._baseFloor32;
-        const wallBoostFloor32 = this._wallBoostFloor32;
         const pxG0 = this._pxG0;
         const pxG1 = this._pxG1;
         const pxT = this._pxT;
@@ -479,6 +467,7 @@ export class TerritoryRenderer {
 
         for (let py = rMinY; py <= rMaxY; py++) {
             const row = py * T;
+            const isGridY = (py & 15) === 0;
             const tileRow = pxMod[py] * PATTERN_TILE;
             const gridRow = pxG0[py] * G;
             const southRow = py + 2 < T ? (py + 2) * T : -1;
@@ -490,8 +479,15 @@ export class TerritoryRenderer {
                 const cov = edgeCov[idx];
 
                 const wDist = wallDist[gridRow + pxG0[px]];
+                const isGrid = isGridY || (px & 15) === 0;
                 const floorCol =
-                    wDist > 0 && wDist <= wallBoostCells ? wallBoostFloor32[idx] : baseFloor32[idx];
+                    wDist > 0 && wDist <= wallBoostCells
+                        ? isGrid
+                            ? BOOST_LINE_32
+                            : BOOST_FILL_32
+                        : isGrid
+                          ? GRID_LINE_32
+                          : FLOOR_FILL_32;
 
                 const prevRem = colBevelRem[px];
                 const prevBo = colBevelOwner[px];
@@ -596,7 +592,7 @@ export class TerritoryRenderer {
         this.texture.uploadData(this._rgba);
     }
 
-    private _rasterizeMinimap(grid: TerritoryGrid): void {
+    private _rasterizeMinimap(grid: TerritoryGrid, orbs?: readonly ArenaOrb[]): void {
         const M = this._miniSize;
         const G = grid.size;
         const owner = grid.ownerGrid;
@@ -615,7 +611,6 @@ export class TerritoryRenderer {
                 if (id === CELL_OUTSIDE) {
                     rgba32[rowM + px] = MINI_OUTSIDE_32;
                 } else if (wallDist[gIdx] <= 2) {
-                    // Crisp blue shoreline outline on shaped minimap (Paper.io 2 style!)
                     rgba32[rowM + px] = MINI_BORDER_32;
                 } else if (id === CELL_EMPTY) {
                     rgba32[rowM + px] = MINI_EMPTY_32;
@@ -624,6 +619,36 @@ export class TerritoryRenderer {
                 }
             }
         }
+
+        // Draw active Power-Up Orbs as crisp 3x3 indicator pips on the minimap
+        if (orbs && orbs.length > 0) {
+            const scaleToMini = M / G;
+            for (let i = 0; i < orbs.length; i++) {
+                const o = orbs[i];
+                if (!o.active) continue;
+                const mx = Math.floor(o.gx * scaleToMini);
+                const my = Math.floor(o.gz * scaleToMini);
+                const col =
+                    o.type === 'speed'
+                        ? MINI_ORB_SPEED_32
+                        : o.type === 'shield'
+                          ? MINI_ORB_SHIELD_32
+                          : o.type === 'freeze'
+                            ? MINI_ORB_FREEZE_32
+                            : MINI_ORB_COIN_32;
+                for (let dy = -1; dy <= 1; dy++) {
+                    const y = my + dy;
+                    if (y < 0 || y >= M) continue;
+                    const rowM = y * M;
+                    for (let dx = -1; dx <= 1; dx++) {
+                        const x = mx + dx;
+                        if (x < 0 || x >= M) continue;
+                        rgba32[rowM + x] = col;
+                    }
+                }
+            }
+        }
+
         this.minimapTexture.uploadData(this._miniRgba);
     }
 
@@ -645,8 +670,8 @@ export class TerritoryRenderer {
                 [18, 18],
             ];
             for (const [cx, cy] of centers) {
-                const dx = (x - cx) / 1.8;
-                const dy = (y - cy) / 2.9;
+                const dx = (x - cx) / 1.45;
+                const dy = (y - cy) / 2.2;
                 if (dx * dx + dy * dy <= 1.0) return 1;
             }
             return 0;

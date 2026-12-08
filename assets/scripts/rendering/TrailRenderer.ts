@@ -1,6 +1,7 @@
 import { Color, Material, Mesh, MeshRenderer, Node, Vec3, utils } from 'cc';
 import { IGameConfig } from '../config/GameConfig';
 import { ContestantState, Vec2XZ } from '../core/GameSimulation';
+import { CameraCullBounds } from './CameraFollowController';
 
 const MAX_VERTS = 8192;
 const MAX_INDICES = 24576;
@@ -94,17 +95,21 @@ export class TrailRenderer {
         contestants: readonly ContestantState[],
         camTargetX?: number,
         camTargetZ?: number,
-        renderAlpha: number = 1.0
+        renderAlpha: number = 1.0,
+        cullBounds?: CameraCullBounds
     ): void {
         const a = renderAlpha < 0 ? 0 : renderAlpha > 1 ? 1 : renderAlpha;
         const useCull = camTargetX !== undefined && camTargetZ !== undefined;
+        const halfX = cullBounds ? cullBounds.halfX : CULL_HALF_X;
+        const northZ = cullBounds ? cullBounds.northZ : CULL_NORTH_Z;
+        const southZ = cullBounds ? cullBounds.southZ : CULL_SOUTH_Z;
         const vis = this._visibleScratch;
         vis.length = 0;
 
         for (let i = 0; i < contestants.length; i++) {
             const c = contestants[i];
             if (!c.alive || !c.outside || c.trailPoints.length < 1) continue;
-            if (useCull && c.isBot && !this._isTrailNearCamera(c, camTargetX!, camTargetZ!)) {
+            if (useCull && c.isBot && !this._isTrailNearCamera(c, camTargetX!, camTargetZ!, halfX, northZ, southZ)) {
                 continue;
             }
             vis.push(c);
@@ -272,10 +277,17 @@ export class TrailRenderer {
         }
     }
 
-    private _isTrailNearCamera(c: ContestantState, camX: number, camZ: number): boolean {
+    private _isTrailNearCamera(
+        c: ContestantState,
+        camX: number,
+        camZ: number,
+        halfX: number,
+        northZ: number,
+        southZ: number
+    ): boolean {
         const dxH = c.x - camX;
         const dzH = c.z - camZ;
-        if (Math.abs(dxH) <= CULL_HALF_X && dzH >= CULL_NORTH_Z && dzH <= CULL_SOUTH_Z) {
+        if (Math.abs(dxH) <= halfX && dzH >= northZ && dzH <= southZ) {
             return true;
         }
         const pts = c.trailPoints;
@@ -284,7 +296,7 @@ export class TrailRenderer {
         for (let i = 0; i < len; i += step) {
             const dx = pts[i].x - camX;
             const dz = pts[i].z - camZ;
-            if (Math.abs(dx) <= CULL_HALF_X && dz >= CULL_NORTH_Z && dz <= CULL_SOUTH_Z) {
+            if (Math.abs(dx) <= halfX && dz >= northZ && dz <= southZ) {
                 return true;
             }
         }
