@@ -1,0 +1,63 @@
+export interface IGameConfig {
+    readonly GRID_SIZE: number;
+    readonly ARENA_RADIUS_CELLS: number;
+    readonly CELL_WORLD_SIZE: number;
+    readonly WORLD_SIZE: number;
+    readonly ARENA_RADIUS_WORLD: number;
+
+    readonly MOVE_SPEED: number;
+    readonly TURN_RATE_RAD: number;
+    readonly CHARACTER_RADIUS: number;
+    readonly TRAIL_HALF_WIDTH: number;
+    readonly TRAIL_POINT_STEP: number;
+
+    readonly START_BASE_RADIUS_CELLS: number;
+    readonly SELF_TRAIL_GRACE_CELLS: number;
+    readonly BOT_COUNT: number;
+    readonly BOT_RESPAWN_DELAY: number;
+    readonly VICTORY_PERCENT: number;
+    readonly LETHAL_BOUNDARY: boolean;
+
+    readonly CAMERA_FOV: number;
+    readonly CAMERA_PITCH_DEG: number;
+    readonly CAMERA_BASE_DIST: number;
+    readonly CAMERA_MAX_ZOOM_BONUS: number;
+    readonly CAMERA_FOLLOW_DAMPING: number;
+
+    readonly TEXTURE_RES: number;
+    readonly MINIMAP_RES: number;
+}
+
+const GRID_SIZE = 160;
+const ARENA_RADIUS_CELLS = 74;
+const CELL_WORLD_SIZE = 0.35;
+
+export const GameConfig: IGameConfig = {
+    GRID_SIZE,
+    ARENA_RADIUS_CELLS,
+    CELL_WORLD_SIZE,
+    WORLD_SIZE: GRID_SIZE * CELL_WORLD_SIZE,
+    ARENA_RADIUS_WORLD: ARENA_RADIUS_CELLS * CELL_WORLD_SIZE,
+
+    MOVE_SPEED: 7.4,
+    TURN_RATE_RAD: 5.6,
+    CHARACTER_RADIUS: 0.72,
+    TRAIL_HALF_WIDTH: 0.44,
+    TRAIL_POINT_STEP: 0.24,
+
+    START_BASE_RADIUS_CELLS: 10,
+    SELF_TRAIL_GRACE_CELLS: 12,
+    BOT_COUNT: 5,
+    BOT_RESPAWN_DELAY: 3.5,
+    VICTORY_PERCENT: 95.0,
+    LETHAL_BOUNDARY: false,
+
+    CAMERA_FOV: 46,
+    CAMERA_PITCH_DEG: 54,
+    CAMERA_BASE_DIST: 21.5,
+    CAMERA_MAX_ZOOM_BONUS: 3.8,
+    CAMERA_FOLLOW_DAMPING: 12.0,
+
+    TEXTURE_RES: 512,
+    MINIMAP_RES: 128,
+};

@@ -1,0 +1,41 @@
+#///////////////////////////
+# Cocos Creator 3D Project
+#///////////////////////////
+library/
+temp/
+local/
+build/
+profiles/
+native/
+native
+*.log
+
+#//////////////////////////
+# Node / NPM / Test Outputs
+#//////////////////////////
+node_modules/
+npm-debug.log*
+qa/dist-tests/
+qa/qa_results.json
+qa/package-lock.json
+research/color-path-io/playwright/package-lock.json
+
+#//////////////////////////
+# Heavy Media & Research Caches
+#//////////////////////////
+research/color-path-io/videos/
+research/color-path-io/playwright/ipc/
+research/color-path-io/playwright/logs/
+*.webm
+*.mp4
+
+#//////////////////////////
+# Python / OS / IDE
+#//////////////////////////
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
