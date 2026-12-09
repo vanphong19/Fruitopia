@@ -10,6 +10,15 @@ import { BotBrain, BotMemory, createBotMemory } from './BotBrain';
 import { CombatResolver } from './CombatResolver';
 import { DefaultRandom, moveTowardAngle, normalizeAngle, RandomSource, shortestAngleDelta } from './MathUtils';
 import { CELL_OUTSIDE, TerritoryGrid } from './TerritoryGrid';
+import {
+    IN_MATCH_STREAK_WINDOW_SEC,
+    MAX_TRAIN_CARS,
+    SKILL_GAUGE_MAX,
+    TRAIN_SPEED_PER_CAR,
+    UpgradeId,
+    getInMatchStreakTier,
+    getSurgeStats,
+} from '../config/ProgressionConfig';
 
 export type MatchPhase = 'MENU_ATTRACT' | 'PLAYING' | 'REVIVE_OFFER' | 'GAME_OVER' | 'VICTORY';
 export type OrbType = 'speed' | 'shield' | 'freeze' | 'coin';
@@ -92,9 +101,8 @@ export interface MilestoneDef {
 }
 
 export const MATCH_MILESTONES: readonly MilestoneDef[] = [
-    { index: 0, threshold: 15, rewardType: 'coin', coins: 35, gems: 0 },
-    { index: 1, threshold: 35, rewardType: 'gem', coins: 40, gems: 2 },
-    { index: 2, threshold: 60, rewardType: 'chest', coins: 85, gems: 3 },
+    { index: 0, threshold: 50, rewardType: 'coin', coins: 100, gems: 0 },
+    { index: 1, threshold: 75, rewardType: 'chest', coins: 0, gems: 0 },
 ];
 
 export type SimEvent =
@@ -141,6 +149,25 @@ export type SimEvent =
     | { type: 'SHIELD_BLOCK'; contestantId: number; isPlayer: boolean; attackerName: string; x: number; z: number }
     | { type: 'MILESTONE'; milestone: MilestoneDef }
     | {
+          type: 'STREAK_UP';
+          count: number;
+          tier: number;
+          multiplier: number;
+          label: string;
+          bonusPoints: number;
+          x: number;
+          z: number;
+      }
+    | { type: 'SKILL_READY'; x: number; z: number }
+    | {
+          type: 'SURGE_ACTIVATE';
+          x: number;
+          z: number;
+          speedSec: number;
+          shieldSec: number;
+          bonusPoints: number;
+      }
+    | {
           type: 'REVIVE_OFFER';
           reason: string;
           peakPercent: number;
@@ -171,8 +198,8 @@ export type SimEvent =
 
 const TEAM_RED_THEME: FruitTheme = {
     id: 'team_red',
-    displayName: 'Berry Squad',
-    shortLabel: 'Berry',
+    displayName: 'Đội Dâu Tây',
+    shortLabel: 'Đội Dâu',
     modelType: 'strawberry',
     modelTint: { r: 255, g: 255, b: 255 },
     territoryColor: { r: 248, g: 68, b: 102 },
@@ -186,8 +213,8 @@ const TEAM_RED_THEME: FruitTheme = {
 
 const TEAM_BLUE_THEME: FruitTheme = {
     id: 'team_blue',
-    displayName: 'Ocean Squad',
-    shortLabel: 'Ocean',
+    displayName: 'Đội Đại Dương',
+    shortLabel: 'Đội Biển',
     modelType: 'blueberry',
     modelTint: { r: 255, g: 255, b: 255 },
     territoryColor: { r: 46, g: 152, b: 252 },
@@ -223,6 +250,19 @@ export class GameSimulation {
     public matchBonusGems: number = 0;
     public reachedMilestoneMask: number = 0;
     public hasRevivedThisMatch: boolean = false;
+    public startingPercent = 0;
+    public matchChests = 0;
+    public readonly trainFruitIds: string[] = [];
+    public trainRecruited = 0;
+    public trainPeak = 0;
+    public finalRank = 1;
+    public playerComboStreak = 0;
+    public playerMaxComboStreak = 0;
+    public playerComboTimer = 0;
+    public playerSkillGauge = 0;
+    public matchComboPoints = 0;
+    private _playerUpgrades: Record<UpgradeId, number> = { speed: 0, territory: 0, shield: 0 };
+    private _startBigger = false;
 
     private readonly _rng: RandomSource;
     private readonly _pendingEvents: SimEvent[] = [];
@@ -239,6 +279,7 @@ export class GameSimulation {
     private _allowReviveOffer: boolean = false;
     private _pendingElimKillerId: number | null = null;
     private _pendingElimReason: string = '';
+    private _simTick: number = 0;
 
     constructor(config: IGameConfig = GameConfig, rng: RandomSource = new DefaultRandom()) {
         this.config = config;
@@ -272,7 +313,7 @@ export class GameSimulation {
         selectedFruitId: string = RANDOM_FRUIT_ID,
         playerName: string = 'You',
         unlockedPool?: readonly string[],
-        options?: { allowReviveOffer?: boolean }
+        options?: { allowReviveOffer?: boolean; upgrades?: Record<UpgradeId, number>; startBigger?: boolean }
     ): void {
         this.phase = 'PLAYING';
         this.elapsedPlaySec = 0;
@@ -281,7 +322,10 @@ export class GameSimulation {
         this._allowReviveOffer = Boolean(options?.allowReviveOffer);
         this._pendingElimKillerId = null;
         this._pendingElimReason = '';
+        this._playerUpgrades = { speed: 0, territory: 0, shield: 0, ...options?.upgrades };
+        this._startBigger = Boolean(options?.startBigger);
         this._setupMatch(true, selectedFruitId, playerName, unlockedPool);
+        this.startingPercent = this.player?.territoryPercent ?? 0;
     }
 
     public setAllowReviveOffer(allow: boolean): void {
@@ -322,8 +366,11 @@ export class GameSimulation {
         p.targetAngle = p.angle;
         p.angularVelocity = 0;
 
-        // Reset all transient state cleanly; preserve kills, peakPercent, orbsUsed, storedOrb & milestones
+        // Reset transient state cleanly; preserve kills, peakPercent, orbsUsed, storedOrb, Fruit Train & milestones
         p.alive = true;
+        this.playerComboStreak = 0;
+        this.playerComboTimer = 0;
+        this.playerSkillGauge = 0;
         p.outside = false;
         p.wallBoosting = false;
         p.speedMultiplier = 1.0;
@@ -369,6 +416,7 @@ export class GameSimulation {
         const reason = this._pendingElimReason || this.endReason || 'Eliminated!';
 
         p.storedOrb = null;
+        this.trainFruitIds.length = 0;
         p.speedOrbTimer = 0;
         p.shieldTimer = 0;
         p.shieldGraceTimer = 0;
@@ -439,7 +487,29 @@ export class GameSimulation {
 
     public activatePlayerOrb(): boolean {
         if (!this.player || !this.player.alive || this.phase !== 'PLAYING') return false;
-        return this.activateContestantOrb(this.player);
+        if (this.player.storedOrb !== null) {
+            return this.activateContestantOrb(this.player);
+        }
+        if (this.playerSkillGauge >= SKILL_GAUGE_MAX) {
+            const p = this.player;
+            const surge = getSurgeStats(this._playerUpgrades);
+            this.playerSkillGauge = 0;
+            p.speedOrbTimer = Math.max(p.speedOrbTimer, surge.speedDurationSec);
+            p.shieldTimer = Math.max(p.shieldTimer, surge.shieldDurationSec);
+            this.matchBonusCoins += surge.bonusPoints;
+            p.orbsUsed++;
+            this.stateVersion++;
+            this._pendingEvents.push({
+                type: 'SURGE_ACTIVATE',
+                x: p.x,
+                z: p.z,
+                speedSec: surge.speedDurationSec,
+                shieldSec: surge.shieldDurationSec,
+                bonusPoints: surge.bonusPoints,
+            });
+            return true;
+        }
+        return false;
     }
 
     public activateContestantOrb(c: ContestantState): boolean {
@@ -477,9 +547,11 @@ export class GameSimulation {
             }
             affectedCount = targets.length;
         } else if (orbType === 'speed') {
-            c.speedOrbTimer = 4.5;
+            const bonusSec = !c.isBot ? this._playerUpgrades.speed * 0.35 : 0;
+            c.speedOrbTimer = Math.max(c.speedOrbTimer, 4.5 + bonusSec);
         } else if (orbType === 'shield') {
-            c.shieldTimer = 5.0;
+            const bonusSec = !c.isBot ? this._playerUpgrades.shield * 0.4 : 0;
+            c.shieldTimer = Math.max(c.shieldTimer, 5.0 + bonusSec);
         }
 
         c.storedOrb = null;
@@ -609,18 +681,29 @@ export class GameSimulation {
     }
 
     public step(rawDt: number): void {
-        if (this.phase === 'REVIVE_OFFER') return;
+        if (this.phase === 'REVIVE_OFFER' || this.phase === 'VICTORY' || this.phase === 'GAME_OVER') return;
         const dt = Math.min(0.05, Math.max(0, rawDt));
         if (dt <= 0) return;
 
         if (this.phase === 'PLAYING') {
             this.elapsedPlaySec += dt;
+            if (this.player && this.player.alive && this.playerComboTimer > 0) {
+                this.playerComboTimer = Math.max(0, this.playerComboTimer - dt);
+                if (this.playerComboTimer === 0 && this.playerComboStreak > 0) {
+                    this.playerComboStreak = 0;
+                    this.stateVersion++;
+                }
+            }
         }
 
         // 0. Update & spawn Power-Up Orbs
+        this._simTick++;
         if (this.config.ORBS_ENABLED) {
             this._updateOrbs(dt);
         }
+
+        const halfWorld = this.config.WORLD_SIZE * 0.5;
+        const invCell = 1 / this.config.CELL_WORLD_SIZE;
 
         // 1. Update contestants movement, Wall-Edge Boost, trails, captures, and combat
         for (let i = 0; i < this.contestants.length; i++) {
@@ -647,18 +730,25 @@ export class GameSimulation {
             if (c.shieldGraceTimer > 0) c.shieldGraceTimer = Math.max(0, c.shieldGraceTimer - dt);
             if (c.freezeTimer > 0) c.freezeTimer = Math.max(0, c.freezeTimer - dt);
 
+            const preGx = Math.floor((c.x + halfWorld) * invCell);
+            const preGz = Math.floor((c.z + halfWorld) * invCell);
+            const wallDist = this.grid.getWallDistanceCells(preGx, preGz);
+
             if (c.isBot && c.botMemory) {
-                c.targetAngle = BotBrain.computeTargetAngle(
-                    c,
-                    c.botMemory,
-                    this.contestants,
-                    this.grid,
-                    this.config,
-                    dt,
-                    this._rng,
-                    this.orbs
-                );
-                // Bots tactically pop stored combat orbs when venturing outside
+                // Stagger open-field Bot AI at 30Hz (coastline urgency stays 60Hz) to halve AI CPU load cleanly
+                if (wallDist <= 6 || ((c.id + this._simTick) & 1) === 0) {
+                    const aiDt = wallDist <= 6 ? dt : dt * 2;
+                    c.targetAngle = BotBrain.computeTargetAngle(
+                        c,
+                        c.botMemory,
+                        this.contestants,
+                        this.grid,
+                        this.config,
+                        aiDt,
+                        this._rng,
+                        this.orbs
+                    );
+                }
                 if (c.storedOrb && c.outside && c.trailCells.length > 6) {
                     this.activateContestantOrb(c);
                 }
@@ -672,8 +762,6 @@ export class GameSimulation {
             c.angularVelocity = dt > 1e-5 ? turned.delta / dt : 0;
 
             // Evaluate Wall-Edge Speed Boost ("Wall Surfing") via O(1) wallDistGrid
-            const curCoord = this.grid.worldToGrid(c.x, c.z);
-            const wallDist = this.grid.getWallDistanceCells(curCoord.gx, curCoord.gz);
             const wasWallBoosting = c.wallBoosting;
             c.wallBoosting = wallDist > 0 && wallDist <= this.config.WALL_BOOST_CELLS;
 
@@ -692,6 +780,8 @@ export class GameSimulation {
             if (c.wallBoosting) targetMult *= this.config.WALL_BOOST_MULTIPLIER;
             if (c.speedOrbTimer > 0) targetMult *= 1.36;
             if (targetMult > 1.55) targetMult = 1.55;
+            if (!c.isBot) targetMult *= 1 + (c.outside ? this._playerUpgrades.speed * 0.04 : 0)
+                + this.trainFruitIds.length * TRAIN_SPEED_PER_CAR;
             if (c.freezeTimer > 0) targetMult *= 0.58;
 
             const rampRate = targetMult > c.speedMultiplier ? this.config.WALL_BOOST_RAMP_UP : this.config.WALL_BOOST_RAMP_DOWN;
@@ -718,24 +808,27 @@ export class GameSimulation {
                 }
             }
 
-            let coord = this.grid.worldToGrid(c.x, c.z);
-            if (!this.grid.isPlayableCell(coord.gx, coord.gz)) {
+            let curGx = Math.floor((c.x + halfWorld) * invCell);
+            let curGz = Math.floor((c.z + halfWorld) * invCell);
+            if (!this.grid.isPlayableCell(curGx, curGz)) {
                 const inward = this.grid.getInwardDirection(c.prevGx, c.prevGz);
                 c.x = c.prevX + inward.nx * this.config.CELL_WORLD_SIZE * 0.7;
                 c.z = c.prevZ + inward.nz * this.config.CELL_WORLD_SIZE * 0.7;
-                coord = this.grid.worldToGrid(c.x, c.z);
-                if (!this.grid.isPlayableCell(coord.gx, coord.gz)) {
+                curGx = Math.floor((c.x + halfWorld) * invCell);
+                curGz = Math.floor((c.z + halfWorld) * invCell);
+                if (!this.grid.isPlayableCell(curGx, curGz)) {
                     c.x = c.prevX;
                     c.z = c.prevZ;
-                    coord = { gx: c.prevGx, gz: c.prevGz };
+                    curGx = c.prevGx;
+                    curGz = c.prevGz;
                 }
             }
 
             // Step through every 4-connected cell traversed since last tick
             this._tempEntered.length = 0;
-            this.grid.stampTrailSegment(c.prevGx, c.prevGz, coord.gx, coord.gz, c.id, this._tempEntered);
-            c.prevGx = coord.gx;
-            c.prevGz = coord.gz;
+            this.grid.stampTrailSegment(c.prevGx, c.prevGz, curGx, curGz, c.id, this._tempEntered);
+            c.prevGx = curGx;
+            c.prevGz = curGz;
 
             let diedThisTick = false;
 
@@ -910,7 +1003,10 @@ export class GameSimulation {
             c.botMemory = createBotMemory(this._rng);
         }
 
-        this.grid.stampCircle(spawnGx, spawnGz, this.config.START_BASE_RADIUS_CELLS, c.territoryOwnerId);
+        const areaMultiplier = !c.isBot && this.phase === 'PLAYING'
+            ? (1 + this._playerUpgrades.territory * 0.10) * (this._startBigger ? 3 : 1) : 1;
+        this.grid.stampCircle(spawnGx, spawnGz, Math.round(this.config.START_BASE_RADIUS_CELLS * Math.sqrt(areaMultiplier)), c.territoryOwnerId);
+        if (!c.isBot && this._playerUpgrades.shield > 0) c.shieldTimer = 2 + this._playerUpgrades.shield;
         this._syncAllCounts();
 
         this._pendingEvents.push({
@@ -925,8 +1021,14 @@ export class GameSimulation {
     public eliminateContestant(victim: ContestantState, killer: ContestantState | null, reason: string): void {
         if (!victim.alive) return;
         if (!victim.isBot && this.phase !== 'PLAYING') return;
+        if (!victim.isBot) {
+            this.finalRank = this.getPlayerRankEntry()?.rank ?? this.finalRank;
+            this.playerComboStreak = 0;
+            this.playerComboTimer = 0;
+            this.playerSkillGauge = 0;
+        }
 
-        // First death with Revive enabled: hold player territory & pause in REVIVE_OFFER until player decides!
+        // First death with Revive enabled: hold player territory & Fruit Train in REVIVE_OFFER until player decides!
         if (!victim.isBot && this.phase === 'PLAYING' && !this.hasRevivedThisMatch && this._allowReviveOffer) {
             victim.alive = false;
             victim.outside = false;
@@ -949,6 +1051,10 @@ export class GameSimulation {
                 kills: victim.kills,
             });
             return;
+        }
+
+        if (!victim.isBot) {
+            this.trainFruitIds.length = 0;
         }
 
         victim.alive = false;
@@ -984,6 +1090,12 @@ export class GameSimulation {
 
         if (killer && killer.id !== victim.id) {
             killer.kills++;
+            if (!killer.isBot && killer.alive && (!killer.teamId || killer.teamId !== victim.teamId)) {
+                this.trainRecruited++;
+                if (this.trainFruitIds.length < MAX_TRAIN_CARS) this.trainFruitIds.push(victim.theme.id);
+                this.trainPeak = Math.max(this.trainPeak, this.trainFruitIds.length);
+                this._advancePlayerCombo(2, 12, 35, victim.x, victim.z);
+            }
         }
 
         this._pendingEvents.push({
@@ -1042,6 +1154,20 @@ export class GameSimulation {
                 z: result.centroidZ || c.z,
                 theme: c.territoryTheme,
             });
+            if (!c.isBot && this.phase === 'PLAYING') {
+                if (result.deltaPercent >= 1.2) {
+                    const steps = result.deltaPercent >= 4.0 ? 2 : 1;
+                    this._advancePlayerCombo(
+                        steps,
+                        result.deltaPercent * 3,
+                        Math.min(35, Math.round(result.deltaPercent * 8)),
+                        result.centroidX || c.x,
+                        result.centroidZ || c.z
+                    );
+                } else if (result.deltaPercent >= 0.4) {
+                    this._addPlayerSkillGauge(Math.max(4, Math.round(result.deltaPercent * 7)), c.x, c.z);
+                }
+            }
         }
 
         // Check if any living opponent lost 100% of their territory (FFA only)
@@ -1078,13 +1204,17 @@ export class GameSimulation {
                 this.reachedMilestoneMask |= bit;
                 this.matchBonusCoins += m.coins;
                 this.matchBonusGems += m.gems;
+                if (m.rewardType === 'chest') this.matchChests++;
                 this._pendingEvents.push({ type: 'MILESTONE', milestone: m });
             }
         }
 
         if (c.territoryPercent >= this.config.VICTORY_PERCENT) {
             this.phase = 'VICTORY';
-            this.endReason = `You conquered ${c.territoryPercent.toFixed(1)}% of the Fruitopia arena!`;
+            this.grid.claimAll(c.territoryOwnerId);
+            for (const actor of this.contestants) { actor.trailCells.length = 0; actor.trailPoints.length = 0; }
+            this._syncAllCounts();
+            this.endReason = 'Bạn đã chinh phục trọn vẹn hòn đảo!';
             this._pendingEvents.push({
                 type: 'VICTORY',
                 reason: this.endReason,
@@ -1154,8 +1284,6 @@ export class GameSimulation {
         for (let i = 0; i < this.orbs.length; i++) {
             const o = this.orbs[i];
             if (!o.active) continue;
-            // Never silently overwrite an already held skill orb; coin orbs can always be picked up
-            if (o.type !== 'coin' && c.storedOrb !== null) continue;
             const dx = o.x - c.x;
             const dz = o.z - c.z;
             if (dx * dx + dz * dz <= rSq) {
@@ -1165,22 +1293,86 @@ export class GameSimulation {
                     coins = 15;
                     if (!c.isBot) {
                         this.matchBonusCoins += coins;
+                        this._addPlayerSkillGauge(10, o.x, o.z);
                     }
+                    this.stateVersion++;
+                    this._pendingEvents.push({
+                        type: 'ORB_PICKUP',
+                        contestantId: c.id,
+                        isPlayer: !c.isBot,
+                        orbType: o.type,
+                        x: o.x,
+                        z: o.z,
+                        coins,
+                    });
                 } else {
-                    c.storedOrb = o.type;
+                    // Instant auto-activate every picked-up skill item right away (never blocked by a stored slot!)
+                    this._pendingEvents.push({
+                        type: 'ORB_PICKUP',
+                        contestantId: c.id,
+                        isPlayer: !c.isBot,
+                        orbType: o.type,
+                        x: o.x,
+                        z: o.z,
+                        coins: 0,
+                    });
+                    this._applyInstantOrbEffect(c, o.type, o.x, o.z);
                 }
-                this.stateVersion++;
-                this._pendingEvents.push({
-                    type: 'ORB_PICKUP',
-                    contestantId: c.id,
-                    isPlayer: !c.isBot,
-                    orbType: o.type,
-                    x: o.x,
-                    z: o.z,
-                    coins,
-                });
             }
         }
+    }
+
+    private _applyInstantOrbEffect(c: ContestantState, orbType: ActiveSkillOrb, ox: number, oz: number): void {
+        let affectedCount = 1;
+        if (orbType === 'speed') {
+            const bonusSec = !c.isBot ? this._playerUpgrades.speed * 0.35 : 0;
+            c.speedOrbTimer = Math.max(c.speedOrbTimer, 4.5 + bonusSec);
+        } else if (orbType === 'shield') {
+            const bonusSec = !c.isBot ? this._playerUpgrades.shield * 0.4 : 0;
+            c.shieldTimer = Math.max(c.shieldTimer, 5.0 + bonusSec);
+        } else if (orbType === 'freeze') {
+            const freezeRadiusSq = (this.config.CELL_WORLD_SIZE * 72) ** 2;
+            const targets: ContestantState[] = [];
+            let nearest: ContestantState | null = null;
+            let nearestSq = Number.POSITIVE_INFINITY;
+            for (let i = 0; i < this.contestants.length; i++) {
+                const other = this.contestants[i];
+                if (!other.alive || other.id === c.id) continue;
+                if (c.teamId > 0 && other.teamId === c.teamId) continue;
+                const dx = other.x - c.x;
+                const dz = other.z - c.z;
+                const d2 = dx * dx + dz * dz;
+                if (d2 <= freezeRadiusSq) {
+                    targets.push(other);
+                }
+                if (d2 < nearestSq) {
+                    nearestSq = d2;
+                    nearest = other;
+                }
+            }
+            if (targets.length === 0 && nearest) {
+                targets.push(nearest);
+            }
+            for (let i = 0; i < targets.length; i++) {
+                targets[i].freezeTimer = Math.max(targets[i].freezeTimer, 4.0);
+            }
+            affectedCount = targets.length;
+        }
+
+        c.orbsUsed++;
+        if (!c.isBot) {
+            this._addPlayerSkillGauge(15, ox, oz);
+        }
+        this.stateVersion++;
+        this._pendingEvents.push({
+            type: 'ORB_ACTIVATE',
+            contestantId: c.id,
+            isPlayer: !c.isBot,
+            orbType,
+            x: ox,
+            z: oz,
+            affectedCount,
+        });
     }
 
     private _findSafeSpawnCoord(ignoreId: number): { gx: number; gz: number } {
@@ -1303,6 +1495,15 @@ export class GameSimulation {
         this._cachedLeaderId = null;
         this.matchBonusCoins = 0;
         this.matchBonusGems = 0;
+        this.matchChests = 0;
+        this.trainFruitIds.length = 0;
+        this.trainRecruited = this.trainPeak = 0;
+        this.playerComboStreak = 0;
+        this.playerMaxComboStreak = 0;
+        this.playerComboTimer = 0;
+        this.playerSkillGauge = 0;
+        this.matchComboPoints = 0;
+        this.startingPercent = 0;
         this.reachedMilestoneMask = 0;
         this._orbSpawnTimer = 2.0;
         this.stateVersion++;
@@ -1496,6 +1697,45 @@ export class GameSimulation {
             orbsUsed: 0,
             botMemory: isBot ? createBotMemory(this._rng) : null,
         };
+    }
+
+    private _addPlayerSkillGauge(amount: number, x: number, z: number): void {
+        if (amount <= 0 || this.phase !== 'PLAYING') return;
+        const wasReady = this.playerSkillGauge >= SKILL_GAUGE_MAX;
+        this.playerSkillGauge = Math.min(SKILL_GAUGE_MAX, this.playerSkillGauge + amount);
+        if (!wasReady && this.playerSkillGauge >= SKILL_GAUGE_MAX) {
+            this._pendingEvents.push({ type: 'SKILL_READY', x, z });
+        }
+        this.stateVersion++;
+    }
+
+    private _advancePlayerCombo(steps: number, baseActionPoints: number, gaugeGain: number, x: number, z: number): void {
+        if (this.phase !== 'PLAYING' || !this.player || !this.player.alive) return;
+        const prevTier = getInMatchStreakTier(this.playerComboStreak);
+        this.playerComboStreak += steps;
+        if (this.playerComboStreak > this.playerMaxComboStreak) {
+            this.playerMaxComboStreak = this.playerComboStreak;
+        }
+        this.playerComboTimer = IN_MATCH_STREAK_WINDOW_SEC;
+        const nextTier = getInMatchStreakTier(this.playerComboStreak);
+        const bonusPoints = nextTier.multiplier > 1 ? Math.max(1, Math.round(baseActionPoints * (nextTier.multiplier - 1))) : 0;
+        if (bonusPoints > 0) {
+            this.matchComboPoints += bonusPoints;
+        }
+        const scaledGauge = Math.round(gaugeGain * nextTier.multiplier);
+        this._addPlayerSkillGauge(scaledGauge, x, z);
+        if (nextTier.tier > 0 && (nextTier.tier > prevTier.tier || steps >= 2)) {
+            this._pendingEvents.push({
+                type: 'STREAK_UP',
+                count: this.playerComboStreak,
+                tier: nextTier.tier,
+                multiplier: nextTier.multiplier,
+                label: nextTier.label,
+                bonusPoints,
+                x,
+                z,
+            });
+        }
     }
 
     private _syncAllCounts(): void {

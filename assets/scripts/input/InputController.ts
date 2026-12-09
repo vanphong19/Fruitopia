@@ -59,9 +59,9 @@ export class InputController {
     private readonly _boundWindowBlur: (() => void) | null = null;
     private readonly _boundVisibilityChange: (() => void) | null = null;
 
-    private static readonly DEADZONE_PX = 10;
+    private static readonly DEADZONE_PX = 6;
     private static readonly KNOB_MAX_RADIUS = 54;
-    private static readonly SLIDE_RADIUS = 72;
+    private static readonly SLIDE_RADIUS = 70;
 
     constructor(canvasNode: Node) {
         this._canvasTransform = canvasNode.getComponent(UITransform)!;

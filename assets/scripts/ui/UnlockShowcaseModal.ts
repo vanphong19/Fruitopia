@@ -1,247 +1,163 @@
-import { BlockInputEvents, Color, Graphics, Label, Node, RenderTexture, Sprite, SpriteFrame, UITransform } from 'cc';
+import { BlockInputEvents, Color, Graphics, Label, Node, RenderTexture, Sprite, SpriteFrame, Tween, UITransform, Vec3, tween } from 'cc';
 import { FruitTheme } from '../config/FruitCatalog';
+import { FruitPreviewStage } from '../rendering/FruitPreviewStage';
+import { ArcadeUI as A, C } from './ArcadeUI';
 import { ResponsiveLayout } from './ResponsiveLayout';
 import { UIBuilder } from './UIBuilder';
-import { UIIcons } from './UIIcons';
-
-const WHITE = new Color(255, 255, 255, 255);
 
 /**
- * Paper.io 2-inspired Hero Unlock Celebration Overlay:
- * - Fully opaque vibrant sky-blue celebration backdrop with sunburst rays (zero background bleed-through!)
- * - Live spinning 3D Fruit preview via shared FruitPreviewStage RenderTexture
- * - Vector checkmark icon & distinct QUEST COMPLETED vs HERO PURCHASED header
+ * Full-screen Stitch Unlock Celebration (`fruitopia_m_kh_a_tr_i_c_y_m_i`):
+ * - Sky-blue gradient stage with radiant white halo & floating pedestal disc
+ * - Interactive 360° rotatable 3D fruit (`FruitPreviewStage` in `'unlock_spotlight'` mode) + bounce animation
+ * - Yellow `Mở khóa thành công!` pill, white fruit name pill with red `MỚI!` badge, mission card & green CTA
  */
 export class UnlockShowcaseModal {
     public readonly root: Node;
+    private readonly _content: Node;
+    private _frame: SpriteFrame | null = null;
+    private _stage: FruitPreviewStage | null = null;
+    private _lastArgs: { theme: FruitTheme; quest: string; ack: () => void } | null = null;
 
-    private readonly _canvasTransform: UITransform;
-    private readonly _stage: Node;
-    private readonly _nameLabel: Label;
-    private readonly _compTitleLabel: Label;
-    private readonly _questLabel: Label;
-    private readonly _previewSprite: Sprite;
-    private readonly _spotlightG: Graphics;
-    private _spriteFrame: SpriteFrame | null = null;
-    private _onAcknowledge: (() => void) | null = null;
-
-    constructor(canvasNode: Node) {
-        this._canvasTransform = canvasNode.getComponent(UITransform)!;
-
-        this.root = UIBuilder.createUINode('UnlockShowcaseRoot', canvasNode);
+    constructor(private readonly _canvas: Node) {
+        this.root = UIBuilder.createUINode('UnlockShowcaseModal', _canvas);
         UIBuilder.stretchFull(this.root);
         this.root.addComponent(BlockInputEvents);
-
-        // Fully opaque (alpha = 255) vibrant sky-blue celebration backdrop with sunburst rays
-        const bg = UIBuilder.createUINode('UnlockBackdrop', this.root, 2800, 2800);
-        const bgG = bg.addComponent(Graphics);
-        bgG.fillColor = new Color(24, 146, 244, 255);
-        bgG.rect(-1400, -1400, 2800, 2800);
-        bgG.fill();
-
-        // Celebratory radial rays
-        bgG.fillColor = new Color(72, 184, 255, 90);
-        const rayCount = 12;
-        for (let i = 0; i < rayCount; i++) {
-            const a0 = (i / rayCount) * Math.PI * 2;
-            const a1 = a0 + Math.PI / rayCount;
-            bgG.moveTo(0, 14);
-            bgG.lineTo(Math.cos(a0) * 1400, 14 + Math.sin(a0) * 1400);
-            bgG.lineTo(Math.cos(a1) * 1400, 14 + Math.sin(a1) * 1400);
-            bgG.close();
-            bgG.fill();
-        }
-
-        // Center celebratory cluster
-        this._stage = UIBuilder.createUINode('UnlockStage', this.root, 360, 520);
-
-        UIBuilder.createLabel('TagTop', this._stage, 'HERO UNLOCKED!', 16, new Color(224, 246, 255, 255), {
-            bold: true,
-            outlineColor: new Color(16, 68, 148, 220),
-            outlineWidth: 2.5,
-            width: 260,
-            height: 24,
-        }).node.setPosition(0, 206, 0);
-
-        // Name Banner Pill + pink NEW badge
-        const banner = UIBuilder.createUINode('NameBanner', this._stage, 248, 48);
-        banner.setPosition(0, 156, 0);
-        UIBuilder.drawRoundedPanel(banner, {
-            width: 248,
-            height: 48,
-            radius: 22,
-            fillColor: new Color(238, 250, 255, 255),
-            strokeColor: new Color(24, 72, 148, 255),
-            strokeWidth: 3.5,
-            shadowColor: new Color(14, 72, 156, 120),
-            shadowOffsetY: -6,
-        });
-        this._nameLabel = UIBuilder.createLabel('HeroName', banner, 'PINEAPPLE', 24, new Color(22, 64, 138, 255), {
-            bold: true,
-            width: 212,
-            height: 32,
-            overflow: Label.Overflow.SHRINK,
-        });
-
-        const newPill = UIBuilder.createUINode('NewRibbon', banner, 58, 22);
-        newPill.setPosition(104, 24, 0);
-        UIBuilder.drawRoundedPanel(newPill, {
-            width: 58,
-            height: 22,
-            radius: 10,
-            fillColor: new Color(246, 72, 138, 255),
-            strokeColor: WHITE,
-            strokeWidth: 2,
-        });
-        UIBuilder.createLabel('NewTxt', newPill, 'NEW', 11, WHITE, { bold: true, width: 48, height: 18 });
-
-        // Glowing spotlight pedestal + 3D Fruit preview sprite
-        const spotlight = UIBuilder.createUINode('SpotlightPedestal', this._stage, 220, 220);
-        spotlight.setPosition(0, 14, 0);
-        this._spotlightG = spotlight.addComponent(Graphics);
-        this._drawSpotlight(new Color(255, 212, 64, 255));
-
-        const spriteNode = UIBuilder.createUINode('UnlockPreviewSprite', spotlight, 184, 184);
-        spriteNode.setPosition(0, 8, 0);
-        const sp = spriteNode.addComponent(Sprite);
-        sp.sizeMode = Sprite.SizeMode.CUSTOM;
-        this._previewSprite = sp;
-
-        // Completed quest / purchase pill
-        const questCard = UIBuilder.createUINode('QuestCompletedCard', this._stage, 286, 58);
-        questCard.setPosition(0, -118, 0);
-        UIBuilder.drawRoundedPanel(questCard, {
-            width: 286,
-            height: 58,
-            radius: 18,
-            fillColor: new Color(16, 98, 192, 235),
-            strokeColor: new Color(172, 230, 255, 220),
-            strokeWidth: 2,
-        });
-
-        const checkDot = UIBuilder.createUINode('CheckCircle', questCard, 32, 32);
-        checkDot.setPosition(-108, 0, 0);
-        const cg = checkDot.addComponent(Graphics);
-        cg.fillColor = new Color(68, 222, 104, 255);
-        cg.strokeColor = WHITE;
-        cg.lineWidth = 2.5;
-        cg.circle(0, 0, 14.5);
-        cg.fill();
-        cg.stroke();
-        UIIcons.drawCheck(cg, 0, 0, 7.5, WHITE);
-
-        this._compTitleLabel = UIBuilder.createLabel('CompTitle', questCard, 'QUEST COMPLETED', 10, new Color(182, 232, 255, 255), {
-            bold: true,
-            horizontalAlign: Label.HorizontalAlign.LEFT,
-            width: 196,
-            height: 16,
-        });
-        this._compTitleLabel.node.setPosition(18, 12, 0);
-
-        this._questLabel = UIBuilder.createLabel('QuestTxt', questCard, 'Play 2 games', 14, WHITE, {
-            bold: true,
-            horizontalAlign: Label.HorizontalAlign.LEFT,
-            width: 204,
-            height: 22,
-            overflow: Label.Overflow.SHRINK,
-        });
-        this._questLabel.node.setPosition(22, -9, 0);
-
-        // Big bright green "GREAT!" CTA button
-        const greatBtn = UIBuilder.createPillButton(this._stage, {
-            name: 'GreatUnlockButton',
-            label: 'GREAT!',
-            width: 220,
-            height: 56,
-            radius: 22,
-            fillColor: new Color(92, 224, 58, 255),
-            bottomLipColor: new Color(42, 156, 24, 255),
-            fontSize: 24,
-            onClick: () => {
-                const cb = this._onAcknowledge;
-                this.close();
-                if (cb) cb();
-            },
-        });
-        greatBtn.node.setPosition(0, -198, 0);
-
-        this.refreshLayout();
+        this._content = UIBuilder.createUINode('UnlockContent', this.root);
+        UIBuilder.stretchFull(this._content);
         this.root.active = false;
-    }
-
-    public setPreviewTexture(renderTexture: RenderTexture): void {
-        if (this._spriteFrame) {
-            this._spriteFrame.destroy();
-        }
-        const sf = new SpriteFrame();
-        sf.packable = false;
-        sf.texture = renderTexture;
-        sf.flipUVY = false;
-        this._spriteFrame = sf;
-        this._previewSprite.spriteFrame = sf;
-    }
-
-    public refreshLayout(): void {
-        const m = ResponsiveLayout.getMetrics(this._canvasTransform);
-        const s = ResponsiveLayout.getModalScale(m, 360, 520, 16, 22);
-        this._stage.setScale(s, s, 1);
-    }
-
-    public show(theme: FruitTheme, questText: string, onAcknowledge: () => void, isPurchase: boolean = false): void {
-        this._onAcknowledge = onAcknowledge;
-        this._nameLabel.string = theme.displayName.toUpperCase();
-        this._compTitleLabel.string = isPurchase ? 'HERO PURCHASED' : 'QUEST COMPLETED';
-        this._questLabel.string = questText;
-        this._drawSpotlight(
-            new Color(theme.territoryColor.r, theme.territoryColor.g, theme.territoryColor.b, 255)
-        );
-        this.refreshLayout();
-        this.root.active = true;
-    }
-
-    public close(): void {
-        this.root.active = false;
-        this._onAcknowledge = null;
     }
 
     public get isOpen(): boolean {
         return this.root.active;
     }
 
-    private _drawSpotlight(accent: Color): void {
-        const g = this._spotlightG;
-        g.clear();
+    public close(): void {
+        this.root.active = false;
+        this._lastArgs = null;
+    }
 
-        g.fillColor = new Color(188, 244, 255, 76);
-        g.circle(0, 4, 102);
-        g.fill();
+    public setPreviewStage(stage: FruitPreviewStage): void {
+        this._stage = stage;
+        this.setPreviewTexture(stage.renderTexture);
+    }
 
-        g.fillColor = new Color(255, 255, 255, 118);
-        g.circle(0, 4, 82);
-        g.fill();
+    public setPreviewTexture(texture: RenderTexture): void {
+        this._frame?.destroy();
+        this._frame = new SpriteFrame();
+        this._frame.texture = texture;
+        this._frame.flipUVY = false;
+    }
 
-        g.fillColor = new Color(16, 102, 198, 128);
-        g.ellipse(0, -56, 86, 24);
-        g.fill();
+    public refreshLayout(): void {
+        if (this.root.active && this._lastArgs) {
+            this._render(this._lastArgs.theme, this._lastArgs.quest, this._lastArgs.ack, false);
+        }
+    }
 
-        g.fillColor = new Color(235, 252, 255, 245);
-        g.strokeColor = WHITE;
-        g.lineWidth = 4;
-        g.ellipse(0, -50, 82, 22);
-        g.fill();
-        g.stroke();
+    public show(theme: FruitTheme, quest: string, acknowledged: () => void, _purchase = false): void {
+        this._lastArgs = { theme, quest, ack: acknowledged };
+        this.root.active = true;
+        this._render(theme, quest, acknowledged, true);
+    }
 
-        g.strokeColor = new Color(accent.r, accent.g, accent.b, 225);
-        g.lineWidth = 3;
-        g.circle(0, 4, 80);
-        g.stroke();
+    private _render(theme: FruitTheme, quest: string, acknowledged: () => void, animate: boolean): void {
+        for (const n of this._content.children.slice()) {
+            n.active = false;
+            n.removeFromParent();
+            n.destroy();
+        }
+        const m = ResponsiveLayout.getMetrics(this._canvas.getComponent(UITransform));
+        const w = Math.min(410, m.width - m.safeLeft - m.safeRight - 32);
+        const top = m.height / 2 - m.safeTop;
+        const bottom = -m.height / 2 + m.safeBottom;
+
+        // 1. Full-screen sky-blue celebration gradient
+        A.background(this._content, m.width + 4, m.height + 4);
+
+        // 2. Top Banner: Yellow pill + White Name Pill + Red `MỚI!` badge
+        A.pill(this._content, 'UnlockBanner', 'Mở khóa thành công!', 0, top - 44, 198, 30, C.yellow, C.ink, C.cocoa, C.cocoa, undefined, undefined, 13);
+        const namePill = A.pill(this._content, 'UnlockFruitName', theme.displayName, 0, top - 94, Math.min(w - 28, 240), 50, C.white, C.cocoa, C.cocoa, C.cocoa, undefined, undefined, 28);
+        A.pill(namePill, 'UnlockNewTag', 'MỚI!', Math.min(w - 28, 240) / 2 - 14, 24, 54, 22, C.crimson, C.white, C.white, '', undefined, undefined, 11);
+
+        // 3. Center Glowing Spotlight + Interactive 360° 3D Fruit + White Pedestal Disc
+        const centerY = (top - 120 + bottom + 170) / 2 + 12;
+        const haloSize = m.isCompact ? 196 : 228;
+
+        // Soft outer radial glow
+        const glowNode = UIBuilder.createUINode('SpotlightOuterGlow', this._content, haloSize + 64, haloSize + 64);
+        glowNode.setPosition(0, centerY);
+        const gg = glowNode.addComponent(Graphics);
+        gg.fillColor = new Color(255, 255, 255, 48);
+        gg.circle(0, 0, haloSize * 0.64);
+        gg.fill();
+        gg.fillColor = new Color(255, 255, 255, 76);
+        gg.circle(0, 0, haloSize * 0.5);
+        gg.fill();
+        gg.strokeColor = new Color(255, 255, 255, 210);
+        gg.lineWidth = 4;
+        gg.circle(0, 0, haloSize * 0.5);
+        gg.stroke();
+
+        // Interactive 3D fruit + circular 3D pedestal stage (drag to rotate 360° + tap to bounce!)
+        const previewHit = UIBuilder.createUINode('UnlockedFruitPreview', this._content, haloSize + 24, haloSize + 24);
+        previewHit.setPosition(0, centerY - 2);
+        if (this._frame) {
+            const s = previewHit.addComponent(Sprite);
+            s.sizeMode = Sprite.SizeMode.CUSTOM;
+            s.spriteFrame = this._frame;
+        }
+        A.bindPreviewDrag(previewHit, this._stage);
+
+        // Subtle 360° hint neatly seated on lower spotlight rim
+        const cue = A.card(this._content, 'UnlockRotateCue', 0, centerY - haloSize * 0.5 - 6, 92, 22, C.purple, C.white, 11, '', 0, 1.5);
+        A.icon(cue, 'rotate3d', -30, 0, 12, C.yellow);
+        A.text(cue, 'UnlockRotateLabel', 'Kéo xoay 3D', 10, 0, 10, C.white, 66);
+
+        // Playful tilted Sparkle & Celebration badges
+        const sp1 = A.circleBadge(this._content, 'SparkleBadgeL', 'sparkle', -haloSize * 0.52, centerY + haloSize * 0.36, 40, C.yellow, C.cocoa, C.cocoa, C.cocoa, 20, 12);
+        const sp2 = A.circleBadge(this._content, 'CelebrationBadgeR', 'celebration', haloSize * 0.52, centerY + haloSize * 0.14, 38, C.green, C.white, C.cocoa, C.cocoa, 19, -12);
+
+        // 4. Completed Mission Callout Card
+        const missionY = Math.max(bottom + 114, centerY - haloSize * 0.5 - 66);
+        const missionW = Math.min(w - 24, 300);
+        const mission = A.card(this._content, 'UnlockMissionCard', 0, missionY, missionW, 66, C.white, C.cocoa, 20, C.cocoa, -4);
+        A.circleBadge(mission, 'UnlockCheckCircle', 'check', -missionW / 2 + 34, 0, 40, C.green, C.white, C.cocoa, '');
+        A.text(mission, 'UnlockCompleted', 'HOÀN THÀNH!', 20, 12, 11, C.green, missionW - 84, Label.HorizontalAlign.LEFT, 16);
+        A.text(mission, 'UnlockQuest', quest, 20, -10, 16, C.cocoa, missionW - 84, Label.HorizontalAlign.LEFT, 24);
+
+        // 5. Full-width glossy green CTA
+        A.button(
+            this._content,
+            'UnlockAcknowledgeBtn',
+            'Tuyệt vời!',
+            0,
+            bottom + 46,
+            w,
+            56,
+            () => {
+                this.close();
+                acknowledged();
+            },
+            C.green,
+            C.white,
+            true,
+            { border: C.cocoa, lip: C.cocoa, radius: 20, fontSize: 21 }
+        );
+
+        if (animate) {
+            A.animateSurfaceEnter(this._content);
+            this._stage?.triggerCelebration('unlock');
+            Tween.stopAllByTarget(sp1);
+            sp1.setScale(0.2, 0.2, 1);
+            tween(sp1).delay(0.12).to(0.26, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+            Tween.stopAllByTarget(sp2);
+            sp2.setScale(0.2, 0.2, 1);
+            tween(sp2).delay(0.2).to(0.26, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+        }
     }
 
     public destroy(): void {
-        if (this._spriteFrame) {
-            this._spriteFrame.destroy();
-            this._spriteFrame = null;
-        }
-        if (this.root.isValid) this.root.destroy();
+        this._frame?.destroy();
+        this.root.destroy();
     }
 }

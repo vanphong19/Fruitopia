@@ -54,6 +54,7 @@ interface CharacterVisualSlot {
     crownBaseY: number;
     hopPhase: number;
     currentBank: number;
+    capturePopTimer: number;
     materials: Material[];
 }
 
@@ -225,6 +226,11 @@ export class FruitCharacterView {
         this._slots.clear();
     }
 
+    public triggerCaptureBounce(contestantId: number): void {
+        const slot = this._slots.get(contestantId);
+        if (slot) slot.capturePopTimer = 0.32;
+    }
+
     public sync(
         contestants: readonly ContestantState[],
         leaderId: number | null,
@@ -232,7 +238,8 @@ export class FruitCharacterView {
         camTargetX?: number,
         camTargetZ?: number,
         renderAlpha: number = 1.0,
-        cullBounds?: CameraCullBounds
+        cullBounds?: CameraCullBounds,
+        playerStreakActive: boolean = false
     ): void {
         const a = renderAlpha < 0 ? 0 : renderAlpha > 1 ? 1 : renderAlpha;
         const useCull = camTargetX !== undefined && camTargetZ !== undefined;
@@ -284,13 +291,19 @@ export class FruitCharacterView {
             const yawDeg = (yawRad * 180) / Math.PI;
             slot.root.setRotationFromEuler(0, yawDeg, 0);
 
-            // Speed-reactive hop, forward lean & banking
-            const isBoosted = c.wallBoosting || c.speedOrbTimer > 0;
+            // Speed-reactive hop, capture celebration pop, forward lean & banking
+            const isBoosted = c.wallBoosting || c.speedOrbTimer > 0 || (!c.isBot && playerStreakActive);
             const hopRate = c.freezeTimer > 0 ? 6.5 : isBoosted ? 15.0 : 11.5;
             slot.hopPhase += dt * hopRate;
             const bounce = Math.abs(Math.sin(slot.hopPhase));
-            const hopY = bounce * (isBoosted ? 0.21 : 0.17);
-            const squashY = 0.92 + bounce * 0.15;
+            let popBoost = 0;
+            if (slot.capturePopTimer > 0) {
+                slot.capturePopTimer = Math.max(0, slot.capturePopTimer - dt);
+                const u = 1 - slot.capturePopTimer / 0.32;
+                popBoost = Math.sin(u * Math.PI) * 0.28;
+            }
+            const hopY = bounce * (isBoosted ? 0.21 : 0.17) + popBoost;
+            const squashY = 0.92 + bounce * 0.15 + popBoost * 0.35;
             const squashXZ = 1.0 / Math.sqrt(squashY);
 
             const targetBank = Math.max(-20, Math.min(20, -c.angularVelocity * 3.4));
@@ -745,6 +758,7 @@ export class FruitCharacterView {
             crownBaseY,
             hopPhase: c.id * 1.17,
             currentBank: 0,
+            capturePopTimer: 0,
             materials,
         };
     }

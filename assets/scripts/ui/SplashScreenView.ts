@@ -20,7 +20,7 @@ const MIN_SPLASH_SEC = 0.95;
 const HOLD_AT_100_SEC = 0.14;
 const FADE_OUT_SEC = 0.26;
 
-const BAR_FILL_COLOR = new Color(255, 168, 12, 255);
+const BAR_FILL_COLOR = new Color(255, 217, 46, 255);
 const BAR_SHINE_COLOR = new Color(255, 244, 152, 190);
 
 /**
@@ -63,7 +63,7 @@ export class SplashScreenView {
     private _displayProgress: number = 0.0;
     private _lastDrawnBarW: number = -1;
     private _lastPercentInt: number = -1;
-    private _statusText: string = 'LOADING FRUITOPIA...';
+    private _statusText: string = 'Đang tải Fruitopia...';
     private _assetsReady: boolean = false;
     private _elapsedSec: number = 0;
     private _holdTimer: number = 0;
@@ -395,8 +395,8 @@ export class SplashScreenView {
 
         if (this._assetsReady && this._displayProgress >= 0.995 && this._elapsedSec >= MIN_SPLASH_SEC) {
             this._displayProgress = 1.0;
-            if (this._statusText !== 'READY TO PLAY!') {
-                this._statusText = 'READY TO PLAY!';
+            if (this._statusText !== 'Sẵn sàng chơi!') {
+                this._statusText = 'Sẵn sàng chơi!';
                 this._statusLabel.string = this._statusText;
             }
             if (!this._fadingOut) {

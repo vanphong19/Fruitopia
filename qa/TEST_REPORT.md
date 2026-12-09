@@ -1,5 +1,7 @@
 # Fruitopia 2.0 — Automated QA & Verification Report
 
+> Current UI and progression architecture: [FRUITOPIA_STITCH.md](../docs/FRUITOPIA_STITCH.md). The report below is the pre-Stitch baseline.
+
 Generated: 2026-12-09 (branch `feat/fruitopia-2.0-production-hardening`)
 
 ## 1. Core Simulation Unit Tests

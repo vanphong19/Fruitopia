@@ -1,5 +1,7 @@
 # Fruit.io MVP — Implementation Plan
 
+> Current UI and progression design: [FRUITOPIA_STITCH.md](FRUITOPIA_STITCH.md). The original MVP plan below is retained for context.
+
 - **Engine**: Cocos Creator 3.8.8 (TypeScript)
 - **Platforms**: Mobile & Web
 - **Mode**: Offline Single-Player vs. 5 AI Fruit Bots

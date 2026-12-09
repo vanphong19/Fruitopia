@@ -58,7 +58,7 @@ export const GameConfig: IGameConfig = {
     ARENA_SHAPE: 'circle',
 
     MOVE_SPEED: 7.4,
-    TURN_RATE_RAD: 5.6,
+    TURN_RATE_RAD: 6.8,
     CHARACTER_RADIUS: 0.56,
     TRAIL_HALF_WIDTH: 0.35,
     TRAIL_POINT_STEP: 0.24,
@@ -80,7 +80,7 @@ export const GameConfig: IGameConfig = {
     ORBS_ENABLED: true,
     ORB_MAX_COUNT: 5,
     ORB_SPAWN_INTERVAL: 5.0,
-    ORB_PICKUP_RADIUS: 1.05,
+    ORB_PICKUP_RADIUS: 1.6,
 
     CAMERA_FOV: 46,
     CAMERA_PITCH_DEG: 54,

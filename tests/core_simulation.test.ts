@@ -616,27 +616,24 @@ test('18. Power-Up Orbs (Speed, Shield blocks 1 slice, Freeze slows rivals, Coin
     }
     assert.ok(sawCoinPickup, 'Coin orb pickup must emit ORB_PICKUP with coins');
 
-    // 2. Speed orb stores & activates speedOrbTimer
+    // 2. Speed orb activates speedOrbTimer immediately on pickup
     sim.spawnOrbAt('speed', p.x, p.z);
     sim.step(1 / 60);
-    assert.equal(p.storedOrb, 'speed', 'Picking up speed orb must store it in slot');
-    assert.equal(sim.activatePlayerOrb(), true, 'activatePlayerOrb must activate stored orb');
-    assert.ok(p.speedOrbTimer > 3.0, 'Activating speed orb must set speedOrbTimer');
+    assert.equal(p.storedOrb, null, 'Speed orb auto-activates immediately instead of sitting in storedOrb');
+    assert.ok(p.speedOrbTimer > 3.0, 'Picking up speed orb must immediately set speedOrbTimer');
     assert.equal(p.orbsUsed, 1, 'orbsUsed counter must increment only for actual skill orb activation (not coin orb)');
 
-    // 3. Freeze orb slows nearby alive rivals
+    // 3. Freeze orb immediately slows nearby alive rivals on pickup
     bot.x = p.x + 6;
     bot.z = p.z;
     sim.spawnOrbAt('freeze', p.x, p.z);
     sim.step(1 / 60);
-    assert.equal(sim.activatePlayerOrb(), true);
-    assert.ok(bot.freezeTimer > 2.5, 'Activating freeze orb must freeze nearby enemy bots');
+    assert.ok(bot.freezeTimer > 2.5, 'Picking up freeze orb must immediately freeze nearby enemy bots');
 
-    // 4. Shield orb absorbs 1 enemy trail cut instead of killing player
+    // 4. Shield orb immediately activates shieldTimer on pickup and absorbs 1 enemy trail cut
     sim.spawnOrbAt('shield', p.x, p.z);
     sim.step(1 / 60);
-    assert.equal(sim.activatePlayerOrb(), true);
-    assert.ok(p.shieldTimer > 4.0, 'Activating shield orb must enable shieldTimer');
+    assert.ok(p.shieldTimer > 4.0, 'Picking up shield orb must immediately enable shieldTimer');
 
     // Place player outside own territory and surround bot with player's trail cells so any bot step crosses it
     const pOutGx = sim.grid.centerCell + 35;
@@ -678,78 +675,44 @@ test('18. Power-Up Orbs (Speed, Shield blocks 1 slice, Freeze slows rivals, Coin
     assert.equal(p.shieldTimer, 0, 'Shield must be consumed after blocking a slice');
     assert.ok(shieldBlocked, 'SHIELD_BLOCK event must be emitted');
 
-    // 5. Milestone emission at 15% threshold (stamp a ~19% disk & force a capture refresh)
+    // 5. Milestone emission at 50% threshold (stamp a ~54% disk & force a capture refresh)
     const center = sim.grid.worldToGrid(0, 0);
-    sim.grid.stampCircle(center.gx, center.gz, 62, p.territoryOwnerId);
+    sim.grid.stampCircle(center.gx, center.gz, 110, p.territoryOwnerId);
     const homeW = sim.grid.gridToWorld(center.gx, center.gz);
     p.x = homeW.wx;
     p.z = homeW.wz;
     p.outside = true;
     sim.grid.setTrailCell(sim.grid.indexOf(center.gx + 1, center.gz), p.id);
     sim.step(1 / 60);
-    assert.ok((sim.reachedMilestoneMask & 1) !== 0, 'First milestone (15%) bit must be set');
+    assert.ok((sim.reachedMilestoneMask & 1) !== 0, 'First milestone (50%) bit must be set');
 });
 
-test('19. PlayerProgressStore persists Coins/Gems/Settings and unlocks heroes via quests & coins', () => {
+test('19. Points profile persists settings, quest unlocks and world records without fruit purchases', () => {
     const mem = new Map<string, string>();
-    const storage: StorageBackend = {
-        getItem: (k) => mem.get(k) ?? null,
-        setItem: (k, v) => mem.set(k, v),
-    };
-
+    const storage: StorageBackend = { getItem: k => mem.get(k) ?? null, setItem: (k,v) => { mem.set(k,v); } };
     const store = new PlayerProgressStore(storage);
-    // Starters unlocked, others locked
+    assert.equal(store.points, 350);
+    assert.equal(store.isFruitUnlocked('apple'), false);
     assert.equal(store.isFruitUnlocked('strawberry'), true);
-    assert.equal(store.isFruitUnlocked('orange'), true);
-    assert.equal(store.isFruitUnlocked('apple'), true);
+    const first = store.recordMatchResult({ modeId: 'classic', islandId: 'circle', peakPercent: 30, kills: 3, orbsUsed: 1, isVictory: false, survivedSec: 40 });
+    assert.ok(first.newlyUnlocked.some(u => u.fruitId === 'watermelon'));
+    assert.ok(first.newlyUnlocked.some(u => u.fruitId === 'grape'));
+    assert.equal(store.isWorldUnlocked('orange'), true);
+    store.recordMatchResult({ modeId: 'islands', islandId: 'starfruit', peakPercent: 18, kills: 1, orbsUsed: 2, isVictory: false });
+    assert.equal(store.isFruitUnlocked('peach'), true);
+    assert.equal(store.isFruitUnlocked('pear'), true);
     assert.equal(store.isFruitUnlocked('lemon'), false);
-    assert.equal(store.isFruitUnlocked('grape'), false);
-
-    // Record 2 matches -> unlocks lemon (Play 2 games), watermelon (Reach 10%), grape (Slice 3)
-    const r1 = store.recordMatchResult({
-        modeId: 'classic',
-        islandId: 'starfruit',
-        peakPercent: 12.5,
-        kills: 3,
-        orbsUsed: 1,
-        isVictory: false,
-    });
-    assert.ok(r1.coinsEarned > 40);
-    assert.equal(r1.isNewBest, true);
-    assert.ok(r1.newlyUnlocked.some((u) => u.fruitId === 'watermelon'), '12.5% peak must unlock watermelon');
-    assert.ok(r1.newlyUnlocked.some((u) => u.fruitId === 'grape'), '3 kills must unlock grape');
-
-    const r2 = store.recordMatchResult({
-        modeId: 'islands',
-        islandId: 'crescent',
-        peakPercent: 18.0,
-        kills: 1,
-        orbsUsed: 2,
-        isVictory: false,
-    });
-    assert.ok(r2.newlyUnlocked.some((u) => u.fruitId === 'lemon'), '2 games played must unlock lemon');
-    assert.ok(r2.newlyUnlocked.some((u) => u.fruitId === 'peach'), '3 total orbs must unlock peach');
-    assert.ok(r2.newlyUnlocked.some((u) => u.fruitId === 'pear'), '2 modes played must unlock pear');
-
-    // Coin purchase unlock for pineapple
-    store.addCurrency(600, 3);
-    assert.equal(store.isFruitUnlocked('pineapple'), false);
-    assert.equal(store.unlockFruitWithCoins('pineapple'), true);
+    assert.equal(store.unlockFruitWithCoins('pineapple'), false);
+    store.recordMatchResult({ modeId: 'classic', islandId: 'circle', peakPercent: 5, kills: 0, orbsUsed: 0, isVictory: false });
     assert.equal(store.isFruitUnlocked('pineapple'), true);
-
-    // Settings + Reload persistence check
     store.updateSettings({ controlStyle: 'fixed', quality: 'balanced', bgm: true });
-    store.setSelection('pineapple', 'islands', 'twin_lagoon');
-
-    const reloaded = new PlayerProgressStore(storage);
-    assert.equal(reloaded.selectedFruitId, 'pineapple');
-    assert.equal(reloaded.selectedModeId, 'islands');
-    assert.equal(reloaded.selectedIslandId, 'twin_lagoon');
-    assert.equal(reloaded.settings.controlStyle, 'fixed');
-    assert.equal(reloaded.settings.quality, 'balanced');
-    assert.equal(reloaded.settings.bgm, true);
-    assert.equal(reloaded.isFruitUnlocked('pineapple'), true);
-    assert.equal(reloaded.getBestPercent('islands', 'crescent'), 18.0);
+    store.setSelection('pineapple', 'islands', 'starfruit');
+    const reload = new PlayerProgressStore(storage);
+    assert.equal(reload.selectedFruitId, 'pineapple');
+    assert.equal(reload.selectedIslandId, 'starfruit');
+    assert.equal(reload.settings.controlStyle, 'fixed');
+    assert.equal(reload.settings.bgm, true);
+    assert.equal(reload.getBestPercent('islands', 'starfruit'), 18);
 });
 
 test('20. Freeze Orb ONLY freezes in-range rivals and does NOT consume orb when 0 targets exist', () => {
@@ -793,25 +756,30 @@ test('20. Freeze Orb ONLY freezes in-range rivals and does NOT consume orb when 
     assert.equal(bots[1].freezeTimer, 0, 'Out-of-range bot must remain unfrozen (no global map freeze)');
 });
 
-test('21. Orb pickup never overwrites an existing skill orb and coin orb never inflates orbsUsed', () => {
+test('21. Sequential orb pickups auto-activate immediately without blocking and coin orb never inflates orbsUsed', () => {
     const sim = new GameSimulation(GameConfig, new SeededRandom(2101));
     sim.startMatch('apple', 'You');
     const p = sim.player!;
-    p.storedOrb = 'shield';
     p.orbsUsed = 0;
 
-    // Walking over a speed orb while holding shield must leave shield intact and speed orb active on floor
-    const speedOrb = sim.spawnOrbAt('speed', p.x, p.z);
+    // Walking over shield then speed back-to-back must collect & activate BOTH immediately (never stuck on floor!)
+    const shieldOrb = sim.spawnOrbAt('shield', p.x, p.z);
     sim.step(1 / 60);
-    assert.equal(p.storedOrb, 'shield', 'Held shield orb must NOT be overwritten');
-    assert.equal(speedOrb.active, true, 'Unpicked floor orb must stay active');
+    assert.equal(shieldOrb.active, false, 'Shield orb must be collected immediately');
+    assert.ok(p.shieldTimer > 4.0, 'Shield orb must immediately activate shield');
+    assert.equal(p.orbsUsed, 1);
 
-    // Walking over a coin orb while holding shield must collect coins without touching shield or orbsUsed
+    const speedOrb = sim.spawnOrbAt('speed', p.x + 1.2, p.z);
+    sim.step(1 / 60);
+    assert.equal(speedOrb.active, false, 'Second skill orb must ALSO be collected immediately without blocking');
+    assert.ok(p.speedOrbTimer > 4.0, 'Speed orb must immediately activate speed boost');
+    assert.equal(p.orbsUsed, 2);
+
+    // Walking over a coin orb collects points without inflating orbsUsed
     const coinOrb = sim.spawnOrbAt('coin', p.x, p.z);
     sim.step(1 / 60);
-    assert.equal(coinOrb.active, false, 'Coin orb must still be collected while holding a skill orb');
-    assert.equal(p.storedOrb, 'shield');
-    assert.equal(p.orbsUsed, 0, 'Coin orb must NOT increment orbsUsed');
+    assert.equal(coinOrb.active, false, 'Coin orb must be collected immediately');
+    assert.equal(p.orbsUsed, 2, 'Coin orb must NOT increment orbsUsed');
     assert.ok(sim.matchBonusCoins >= 15);
 });
 
@@ -917,8 +885,8 @@ test('24. Teams mode teammate capture triggers player milestones & victory clean
     const c = sim.grid.centerCell;
     const wHome = sim.grid.gridToWorld(c, c);
 
-    // 1. Stamp ~22% team territory via official grid API and let TEAMMATE complete a capture -> triggers 15% milestone
-    sim.grid.stampCircle(c, c, 66, p.territoryOwnerId);
+    // 1. Stamp >50% team territory and let TEAMMATE complete a capture -> triggers the points milestone
+    sim.grid.stampCircle(c, c, 105, p.territoryOwnerId);
     mate.x = wHome.wx;
     mate.z = wHome.wz;
     mate.prevGx = c + 1;
@@ -927,7 +895,7 @@ test('24. Teams mode teammate capture triggers player milestones & victory clean
     sim.grid.setTrailCell(sim.grid.indexOf(c + 1, c), mate.id);
     sim.consumeEvents();
     sim.step(1 / 60);
-    assert.ok((sim.reachedMilestoneMask & 1) !== 0, 'Teammate capture past 15% must trigger player milestone 1');
+    assert.ok((sim.reachedMilestoneMask & 1) !== 0, 'Teammate capture past 50% must trigger player milestone 1');
 
     // 2. Stamp >96% team territory and let TEAMMATE complete a capture -> triggers VICTORY for player
     sim.grid.stampCircle(c, c, teamsCfg.ARENA_RADIUS_CELLS, p.territoryOwnerId);
@@ -940,50 +908,29 @@ test('24. Teams mode teammate capture triggers player milestones & victory clean
     sim.consumeEvents();
     sim.step(1 / 60);
     assert.equal(sim.phase, 'VICTORY', 'Teammate reaching >=95% team territory must trigger VICTORY for player');
-    assert.equal(sim.reachedMilestoneMask, 0b111, 'All 3 milestones must trigger');
+    assert.equal(sim.reachedMilestoneMask, 0b11, 'Both point and chest milestones must trigger');
+    assert.equal(p.territoryPercent, 100);
+    assert.equal(sim.matchChests, 1);
 });
 
-test('25. Idempotent match settlement prevents double-counting rewards, kills, quests & gamesPlayed', () => {
-    const mem = new Map<string, string>();
-    const storage: StorageBackend = {
-        getItem: (k) => mem.get(k) ?? null,
-        setItem: (k, v) => mem.set(k, v),
-        removeItem: (k) => { mem.delete(k); },
-    };
+test('25. Settlement replay protection survives reload and point spending cannot overspend', () => {
+    const mem = new Map<string,string>();
+    const storage: StorageBackend = { getItem:k=>mem.get(k)??null, setItem:(k,v)=>{mem.set(k,v);} };
     const store = new PlayerProgressStore(storage);
-    const coins0 = store.coins;
-    const gems0 = store.gems;
-
-    const payload = {
-        modeId: 'classic' as const,
-        islandId: 'starfruit' as const,
-        peakPercent: 15.0,
-        kills: 2,
-        orbsUsed: 1,
-        isVictory: false,
-        bonusCoins: 35,
-        bonusGems: 2,
-    };
-
-    const s1 = store.settleMatchIdempotent('match-1', payload);
-    const coinsAfter1 = store.coins;
-    const gemsAfter1 = store.gems;
-    const s2 = store.settleMatchIdempotent('match-1', payload);
-
-    assert.equal(store.stats.gamesPlayed, 1, 'Repeated settlement with same token must NOT increment gamesPlayed');
-    assert.equal(store.stats.totalKills, 2, 'Repeated settlement must NOT double kills');
-    assert.equal(store.coins, coinsAfter1, 'Repeated settlement must NOT double coins');
-    assert.equal(store.gems, gemsAfter1, 'Repeated settlement must NOT double gems');
-    assert.equal(s1.coinsEarned, s2.coinsEarned);
-    assert.ok(coinsAfter1 > coins0 && gemsAfter1 === gems0 + 2);
-
-    // Gems spend & Gem hero unlock
-    assert.equal(store.spendGems(REVIVE_GEM_COST), true);
-    assert.equal(store.gems, gemsAfter1 - REVIVE_GEM_COST);
-    assert.equal(store.spendGems(999), false, 'Cannot overspend Gems');
-    store.addCurrency(0, 10);
-    assert.equal(store.unlockFruitWithGems('lemon'), true);
-    assert.equal(store.isFruitUnlocked('lemon'), true);
+    const input = { modeId: 'classic' as const, islandId: 'circle' as const, peakPercent: 15, kills: 2, orbsUsed: 1, isVictory: false, survivedSec: 40, bonusPoints: 35 };
+    const first = store.settleMatchIdempotent('match-1', input);
+    const points = store.points;
+    assert.equal(store.settleMatchIdempotent('match-1', input), first);
+    const reload = new PlayerProgressStore(storage);
+    assert.equal(reload.settleMatchIdempotent('match-1', input).pointsEarned, first.pointsEarned);
+    assert.equal(reload.points, points);
+    assert.equal(reload.stats.gamesPlayed, 1);
+    assert.equal(reload.spendPoints(REVIVE_GEM_COST), true);
+    assert.equal(reload.points, points - REVIVE_GEM_COST);
+    assert.equal(reload.spendPoints(99999), false);
+    assert.equal(reload.spendPoints(-1), false);
+    assert.equal(reload.spendPoints(0.1), false);
+    assert.equal(reload.unlockFruitWithGems('lemon'), false);
 });
 
 test('26. Save migration handles v1 legacy key, partial/invalid v2, corrupt JSON, and resetProgress clears legacy key', () => {
@@ -995,7 +942,7 @@ test('26. Save migration handles v1 legacy key, partial/invalid v2, corrupt JSON
         removeItem: (k) => { mem1.delete(k); },
     };
     const migrated = new PlayerProgressStore(st1);
-    assert.equal(migrated.getBestPercent('classic', 'starfruit'), 42.5);
+    assert.equal(migrated.getBestPercent('classic', 'circle'), 42.5);
     assert.equal(migrated.stats.maxPercent, 42.5);
 
     // resetProgress MUST wipe legacy key so 42.5 does not come back!
@@ -1022,11 +969,10 @@ test('26. Save migration handles v1 legacy key, partial/invalid v2, corrupt JSON
     ]);
     const st2: StorageBackend = { getItem: (k) => mem2.get(k) ?? null, setItem: (k, v) => mem2.set(k, v) };
     const sanitized = new PlayerProgressStore(st2);
-    assert.equal(sanitized.coins, 0);
-    assert.equal(sanitized.gems, 5);
+    assert.equal(sanitized.points, 250);
     assert.equal(sanitized.selectedModeId, 'classic');
-    assert.equal(sanitized.selectedIslandId, 'starfruit');
-    assert.equal(sanitized.selectedFruitId, 'random', 'Locked selectedFruitId must fallback to random');
+    assert.equal(sanitized.selectedIslandId, 'circle');
+    assert.equal(sanitized.selectedFruitId, 'strawberry', 'Locked selectedFruitId must fallback to starter');
     assert.equal(sanitized.isFruitUnlocked('lemon'), true, 'Valid unlocked fruit must be preserved');
     assert.equal(sanitized.isFruitUnlocked('strawberry'), true, 'Starter fruits always preserved');
     assert.equal(sanitized.settings.sfx, false, 'Valid setting must be preserved');
@@ -1038,8 +984,7 @@ test('26. Save migration handles v1 legacy key, partial/invalid v2, corrupt JSON
     const mem3 = new Map<string, string>([['fruitopia_profile_v2', '{broken json!!!']]);
     const st3: StorageBackend = { getItem: (k) => mem3.get(k) ?? null, setItem: (k, v) => mem3.set(k, v) };
     const recovered = new PlayerProgressStore(st3);
-    assert.equal(recovered.coins, 100);
-    assert.equal(recovered.gems, 5);
+    assert.equal(recovered.points, 350);
 });
 
 test('27. TerritoryGrid stampCircle has no cardinal spikes & Chamfer wallDist is smooth on diagonals', () => {

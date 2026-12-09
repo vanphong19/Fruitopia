@@ -88,7 +88,8 @@ export function buildModeConfig(
     }
 ): IGameConfig {
     const base = options?.baseConfig ?? GameConfig;
-    const startMult = options?.startBigger ? 1.45 : 1.0;
+    // Player-only starting perks are applied by GameSimulation, never to bot bases.
+    const startMult = 1.0;
     const textureRes = options?.textureRes ?? base.TEXTURE_RES;
 
     let arenaRadiusCells = base.ARENA_RADIUS_CELLS;
@@ -96,7 +97,7 @@ export function buildModeConfig(
     let turnRate = base.TURN_RATE_RAD;
     let botCount = base.BOT_COUNT;
     let teamCount = 0;
-    let shape: ArenaShapeId = 'circle';
+    let shape: ArenaShapeId = islandShape;
     let startBaseCells = Math.round(base.START_BASE_RADIUS_CELLS * startMult);
     let wallBoostCells = base.WALL_BOOST_CELLS;
 

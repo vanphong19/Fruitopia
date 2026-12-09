@@ -112,6 +112,26 @@ export class TerritoryGrid {
         this._dirtyRectCount = 0;
     }
 
+    /** Finish a conquered island atomically, including neutral cells and exposed trails. */
+    public claimAll(ownerId: number): void {
+        this._ownerCounts.fill(0);
+        this._ownerMinX.fill(this.size); this._ownerMinZ.fill(this.size);
+        this._ownerMaxX.fill(-1); this._ownerMaxZ.fill(-1);
+        this.trailGrid.fill(0);
+        for (let i = 0; i < this.ownerGrid.length; i++) {
+            if (this.ownerGrid[i] === CELL_OUTSIDE) continue;
+            this.ownerGrid[i] = ownerId;
+            const x = i % this.size, z = Math.floor(i / this.size);
+            this._ownerMinX[ownerId] = Math.min(this._ownerMinX[ownerId], x);
+            this._ownerMaxX[ownerId] = Math.max(this._ownerMaxX[ownerId], x);
+            this._ownerMinZ[ownerId] = Math.min(this._ownerMinZ[ownerId], z);
+            this._ownerMaxZ[ownerId] = Math.max(this._ownerMaxZ[ownerId], z);
+        }
+        this._ownerCounts[ownerId] = this.totalPlayableCells;
+        this.dirty = this.fullDirty = true;
+        this.markDirtyRect(0, this.size - 1, 0, this.size - 1);
+    }
+
     public markDirtyRect(minX: number, maxX: number, minZ: number, maxZ: number): void {
         const maxIdx = this.size - 1;
         const x0 = minX < 0 ? 0 : minX > maxIdx ? maxIdx : minX;

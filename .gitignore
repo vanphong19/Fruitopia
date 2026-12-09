@@ -17,6 +17,10 @@ node_modules/
 npm-debug.log*
 qa/dist-tests/
 qa/qa_results.json
+qa/stitch-results.json
+qa/screenshots/
+qa/stitch-screenshots/
+qa/STITCH_REPORT.md
 qa/package-lock.json
 
 #//////////////////////////

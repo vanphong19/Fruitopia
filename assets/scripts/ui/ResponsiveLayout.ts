@@ -84,7 +84,7 @@ export class ResponsiveLayout {
             // Portrait: Row 1 = Pause (left) + ProgressBar (center) + KillPill (right)
             // Row 2 = StatusPill (left) + Leaderboard (right); Toast sits safely below both.
             const progressW = Math.max(180, Math.min(248, width - leftMargin - rightMargin - 134));
-            const fixedBottomOffset = bottomMargin + 104;
+            const fixedBottomOffset = bottomMargin + 192;
             hud = {
                 topMargin,
                 bottomMargin,
@@ -118,7 +118,7 @@ export class ResponsiveLayout {
         } else {
             // Landscape: wide horizontal space allows clean 3-column top layout
             const progressW = Math.min(256, Math.max(196, width * 0.25));
-            const fixedBottomOffset = bottomMargin + 96;
+            const fixedBottomOffset = bottomMargin + 176;
             hud = {
                 topMargin,
                 bottomMargin,

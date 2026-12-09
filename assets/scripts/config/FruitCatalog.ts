@@ -35,7 +35,7 @@ const AUTO_PATTERNS: readonly TerritoryPatternType[] = ['seeds', 'citrus', 'melo
 const CURATED_THEME_LIST: readonly FruitTheme[] = [
     {
         id: 'apple',
-        displayName: 'Apple',
+        displayName: 'Táo',
         shortLabel: 'Táo',
         modelType: 'apple',
         modelTint: { r: 255, g: 255, b: 255 },
@@ -49,7 +49,7 @@ const CURATED_THEME_LIST: readonly FruitTheme[] = [
     },
     {
         id: 'blueberry',
-        displayName: 'Blueberry',
+        displayName: 'Việt Quất',
         shortLabel: 'Việt Quất',
         modelType: 'blueberry',
         modelTint: { r: 255, g: 255, b: 255 },
@@ -63,7 +63,7 @@ const CURATED_THEME_LIST: readonly FruitTheme[] = [
     },
     {
         id: 'grape',
-        displayName: 'Grape',
+        displayName: 'Nho Tím',
         shortLabel: 'Nho',
         modelType: 'grape',
         modelTint: { r: 255, g: 255, b: 255 },
@@ -77,7 +77,7 @@ const CURATED_THEME_LIST: readonly FruitTheme[] = [
     },
     {
         id: 'lemon',
-        displayName: 'Lemon',
+        displayName: 'Chanh',
         shortLabel: 'Chanh',
         modelType: 'lemon',
         modelTint: { r: 255, g: 255, b: 255 },
@@ -91,7 +91,7 @@ const CURATED_THEME_LIST: readonly FruitTheme[] = [
     },
     {
         id: 'orange',
-        displayName: 'Orange',
+        displayName: 'Cam',
         shortLabel: 'Cam',
         modelType: 'orange',
         modelTint: { r: 255, g: 255, b: 255 },
@@ -105,7 +105,7 @@ const CURATED_THEME_LIST: readonly FruitTheme[] = [
     },
     {
         id: 'peach',
-        displayName: 'Peach',
+        displayName: 'Đào',
         shortLabel: 'Đào',
         modelType: 'peach',
         modelTint: { r: 255, g: 255, b: 255 },
@@ -119,7 +119,7 @@ const CURATED_THEME_LIST: readonly FruitTheme[] = [
     },
     {
         id: 'pear',
-        displayName: 'Pear',
+        displayName: 'Lê',
         shortLabel: 'Lê',
         modelType: 'pear',
         modelTint: { r: 255, g: 255, b: 255 },
@@ -133,7 +133,7 @@ const CURATED_THEME_LIST: readonly FruitTheme[] = [
     },
     {
         id: 'pineapple',
-        displayName: 'Pineapple',
+        displayName: 'Dứa Vàng',
         shortLabel: 'Dứa',
         modelType: 'pineapple',
         modelTint: { r: 255, g: 255, b: 255 },
@@ -147,7 +147,7 @@ const CURATED_THEME_LIST: readonly FruitTheme[] = [
     },
     {
         id: 'strawberry',
-        displayName: 'Strawberry',
+        displayName: 'Dâu Tây',
         shortLabel: 'Dâu Tây',
         modelType: 'strawberry',
         modelTint: { r: 255, g: 255, b: 255 },
@@ -161,7 +161,7 @@ const CURATED_THEME_LIST: readonly FruitTheme[] = [
     },
     {
         id: 'watermelon',
-        displayName: 'Watermelon',
+        displayName: 'Dưa Hấu',
         shortLabel: 'Dưa Hấu',
         modelType: 'watermelon',
         modelTint: { r: 255, g: 255, b: 255 },
@@ -369,7 +369,7 @@ export function buildFruitCatalog(discoveredModelIds: readonly string[]): FruitT
         themes.push(CURATED_FRUIT_THEMES[id] ?? createDynamicFruitTheme(id));
     });
 
-    themes.sort((a, b) => a.displayName.localeCompare(b.displayName));
+    themes.sort((a, b) => a.id.localeCompare(b.id));
     return themes;
 }
 

@@ -43,11 +43,19 @@ export class TrailRenderer {
 
     private readonly _visibleScratch: ContestantState[] = [];
     private readonly _lastSigs: CachedTrailSig[] = [];
+    private readonly _capCos: Float32Array = new Float32Array(10);
+    private readonly _capSin: Float32Array = new Float32Array(10);
+    private readonly _capOut = { vCount: 0, iCount: 0 };
     private _lastVisibleCount: number = 0;
     private _forceRebuild: boolean = true;
 
     constructor(parent: Node, config: IGameConfig) {
         this._config = config;
+        for (let s = 0; s < 10; s++) {
+            const ang = (s / 10) * Math.PI * 2;
+            this._capCos[s] = Math.cos(ang);
+            this._capSin[s] = Math.sin(ang);
+        }
         this.root = new Node('JuiceTrailsRoot');
         parent.addChild(this.root);
 
@@ -96,7 +104,8 @@ export class TrailRenderer {
         camTargetX?: number,
         camTargetZ?: number,
         renderAlpha: number = 1.0,
-        cullBounds?: CameraCullBounds
+        cullBounds?: CameraCullBounds,
+        playerStreakActive: boolean = false
     ): void {
         const a = renderAlpha < 0 ? 0 : renderAlpha > 1 ? 1 : renderAlpha;
         const useCull = camTargetX !== undefined && camTargetZ !== undefined;
@@ -131,7 +140,7 @@ export class TrailRenderer {
                 const sig = this._lastSigs[i];
                 const hx = c.prevX + (c.x - c.prevX) * a;
                 const hz = c.prevZ + (c.z - c.prevZ) * a;
-                const boosted = c.wallBoosting || c.speedOrbTimer > 0;
+                const boosted = c.wallBoosting || c.speedOrbTimer > 0 || (!c.isBot && playerStreakActive);
                 const movedSq = (hx - sig.headX) * (hx - sig.headX) + (hz - sig.headZ) * (hz - sig.headZ);
                 if (
                     sig.id !== c.id ||
@@ -153,7 +162,7 @@ export class TrailRenderer {
             const c = vis[i];
             const hx = c.prevX + (c.x - c.prevX) * a;
             const hz = c.prevZ + (c.z - c.prevZ) * a;
-            const boosted = c.wallBoosting || c.speedOrbTimer > 0;
+            const boosted = c.wallBoosting || c.speedOrbTimer > 0 || (!c.isBot && playerStreakActive);
             if (i >= this._lastSigs.length) {
                 this._lastSigs.push({
                     id: c.id,
@@ -195,8 +204,8 @@ export class TrailRenderer {
         // Pass 1: All outer juice ribbons (y = 0.075)
         for (let i = 0; i < vis.length; i++) {
             const c = vis[i];
-            const boosted = c.wallBoosting || c.speedOrbTimer > 0;
-            const halfW = boosted ? baseHalfW * 1.12 : baseHalfW;
+            const boosted = c.wallBoosting || c.speedOrbTimer > 0 || (!c.isBot && playerStreakActive);
+            const halfW = boosted ? baseHalfW * 1.15 : baseHalfW;
             const hx = c.prevX + (c.x - c.prevX) * a;
             const hz = c.prevZ + (c.z - c.prevZ) * a;
             const tc = c.territoryTheme.trailColor;
@@ -209,7 +218,7 @@ export class TrailRenderer {
                 tc.r * inv255,
                 tc.g * inv255,
                 tc.b * inv255,
-                (boosted ? 235 : 215) * inv255,
+                (boosted ? 236 : 216) * inv255,
                 pointStride,
                 vCount,
                 iCount
@@ -222,13 +231,18 @@ export class TrailRenderer {
                 if (res.minZ < minZ) minZ = res.minZ;
                 if (res.maxZ > maxZ) maxZ = res.maxZ;
             }
+            // Smooth rounded head cap so the juice trail merges seamlessly beneath the character
+            const cap = this._appendCap(hx, hz, halfW, 0.076, tc.r * inv255, tc.g * inv255, tc.b * inv255, (boosted ? 236 : 216) * inv255, vCount, iCount);
+            vCount = cap.vCount;
+            iCount = cap.iCount;
         }
 
-        // Pass 2: All white/aqua glossy center streaks strictly on top (y = 0.092)
+        // Pass 2: All white/gold glossy center streaks strictly on top (y = 0.092)
         for (let i = 0; i < vis.length; i++) {
             const c = vis[i];
-            const boosted = c.wallBoosting || c.speedOrbTimer > 0;
-            const glossW = baseHalfW * (boosted ? 0.46 : 0.34);
+            const isGoldFever = !c.isBot && playerStreakActive;
+            const boosted = c.wallBoosting || c.speedOrbTimer > 0 || isGoldFever;
+            const glossW = baseHalfW * (boosted ? 0.48 : 0.36);
             const hx = c.prevX + (c.x - c.prevX) * a;
             const hz = c.prevZ + (c.z - c.prevZ) * a;
             const res = this._appendRibbon(
@@ -237,10 +251,10 @@ export class TrailRenderer {
                 hz,
                 glossW,
                 0.092,
-                boosted ? 0.92 : 1.0,
                 1.0,
-                1.0,
-                (boosted ? 195 : 135) * inv255,
+                isGoldFever ? 0.94 : 1.0,
+                isGoldFever ? 0.62 : 1.0,
+                (boosted ? 208 : 148) * inv255,
                 pointStride,
                 vCount,
                 iCount
@@ -468,6 +482,61 @@ export class TrailRenderer {
         out.maxX = maxX;
         out.minZ = minZ;
         out.maxZ = maxZ;
+        return out;
+    }
+
+    private _appendCap(
+        cx: number,
+        cz: number,
+        radius: number,
+        y: number,
+        r: number,
+        g: number,
+        b: number,
+        a: number,
+        startVert: number,
+        startIdx: number
+    ): { vCount: number; iCount: number } {
+        const segs = 10;
+        const out = this._capOut;
+        if (startVert + segs + 1 > MAX_VERTS || startIdx + segs * 3 > MAX_INDICES) {
+            out.vCount = startVert;
+            out.iCount = startIdx;
+            return out;
+        }
+        const positions = this._positions;
+        const colors = this._colors;
+        const indices = this._indices;
+        const cosT = this._capCos;
+        const sinT = this._capSin;
+        let v = startVert;
+        let idx = startIdx;
+        const centerV = v++;
+        positions[centerV * 3] = cx;
+        positions[centerV * 3 + 1] = y;
+        positions[centerV * 3 + 2] = cz;
+        colors[centerV * 4] = r;
+        colors[centerV * 4 + 1] = g;
+        colors[centerV * 4 + 2] = b;
+        colors[centerV * 4 + 3] = a;
+        for (let s = 0; s < segs; s++) {
+            const pv = v++;
+            positions[pv * 3] = cx + cosT[s] * radius;
+            positions[pv * 3 + 1] = y;
+            positions[pv * 3 + 2] = cz + sinT[s] * radius;
+            colors[pv * 4] = r;
+            colors[pv * 4 + 1] = g;
+            colors[pv * 4 + 2] = b;
+            colors[pv * 4 + 3] = a;
+        }
+        for (let s = 0; s < segs; s++) {
+            const next = s + 1 < segs ? s + 1 : 0;
+            indices[idx++] = centerV;
+            indices[idx++] = centerV + 1 + next;
+            indices[idx++] = centerV + 1 + s;
+        }
+        out.vCount = v;
+        out.iCount = idx;
         return out;
     }
 

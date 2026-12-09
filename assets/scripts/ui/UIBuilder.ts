@@ -1,5 +1,6 @@
 import {
     BlockInputEvents,
+    Font,
     Button,
     Color,
     Graphics,
@@ -45,6 +46,9 @@ export interface ButtonStyle {
  */
 export class UIBuilder {
     public static readonly MIN_TOUCH_TARGET = 44;
+    public static displayFont: Font | null = null;
+    public static bodyFont: Font | null = null;
+    public static monoFont: Font | null = null;
 
     public static createUINode(name: string, parent: Node, width: number = 0, height: number = 0): Node {
         const node = new Node(name);
@@ -131,6 +135,8 @@ export class UIBuilder {
         const height = options?.height ?? Math.max(fontSize + 10, Math.round(fontSize * 1.4));
         const node = UIBuilder.createUINode(name, parent, width, height);
         const label = node.addComponent(Label);
+        const font = /percent|timer|points|count/i.test(name) ? UIBuilder.monoFont : fontSize >= 18 ? UIBuilder.displayFont : UIBuilder.bodyFont;
+        if (font) { label.font = font; label.useSystemFont = false; }
         const hAlign = options?.horizontalAlign ?? Label.HorizontalAlign.CENTER;
 
         label.string = text;
@@ -156,6 +162,9 @@ export class UIBuilder {
             label.outlineColor = options.outlineColor;
             label.outlineWidth = options.outlineWidth!;
         }
+        // Adding Label runs its default auto-size before overflow is configured.
+        // Restore the requested bounds AFTER all setters so SHRINK does not inherit "Label" dimensions.
+        node.getComponent(UITransform)!.setContentSize(width, height);
         return label;
     }
 

@@ -7,7 +7,7 @@ import { CELL_EMPTY, CELL_OUTSIDE, TerritoryGrid } from '../core/TerritoryGrid';
 
 const PATTERN_TILE = 24;
 const BEVEL_PX = 4;
-const MINIMAP_UPDATE_INTERVAL_SEC = 0.12;
+const MINIMAP_UPDATE_INTERVAL_SEC = 0.22;
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
 
@@ -109,6 +109,7 @@ export class TerritoryRenderer {
     private _hasFullUploaded: boolean = false;
     private _minimapDirty: boolean = true;
     private _minimapCooldown: number = 0;
+    private _lastOrbMiniSig: number = -1;
 
     private _mesh: Mesh;
     private readonly _mr: MeshRenderer;
@@ -266,8 +267,8 @@ export class TerritoryRenderer {
                 Math.min(255, tc.b + 24),
                 255
             );
-            this._colPat1_32[id] = packRGBA32(pc.r, pc.g, pc.b, 255);
-            this._colPat2_32[id] = packRGBA32(pa.r, pa.g, pa.b, 255);
+            this._colPat1_32[id] = blendRGBA32(this._colBase32[id], packRGBA32(pc.r, pc.g, pc.b, 255), 118);
+            this._colPat2_32[id] = blendRGBA32(this._colBase32[id], packRGBA32(pa.r, pa.g, pa.b, 255), 108);
             this._patMaskById[id] = this._patternMasks[theme.patternType] || this._patternMasks.dots;
         }
         return paletteChangedWithCells;
@@ -293,9 +294,29 @@ export class TerritoryRenderer {
             } else {
                 const rects = grid.dirtyRects;
                 const count = grid.dirtyRectCount;
-                for (let i = 0; i < count; i++) {
-                    const r = rects[i];
+                if (count === 1) {
+                    const r = rects[0];
                     this._rasterizeRegion(grid, r.minX, r.maxX, r.minZ, r.maxZ, false);
+                } else {
+                    let uMinX = grid.size - 1, uMaxX = 0, uMinZ = grid.size - 1, uMaxZ = 0;
+                    let sumArea = 0;
+                    for (let i = 0; i < count; i++) {
+                        const r = rects[i];
+                        if (r.minX < uMinX) uMinX = r.minX;
+                        if (r.maxX > uMaxX) uMaxX = r.maxX;
+                        if (r.minZ < uMinZ) uMinZ = r.minZ;
+                        if (r.maxZ > uMaxZ) uMaxZ = r.maxZ;
+                        sumArea += (r.maxX - r.minX + 1) * (r.maxZ - r.minZ + 1);
+                    }
+                    const unionArea = (uMaxX - uMinX + 1) * (uMaxZ - uMinZ + 1);
+                    if (unionArea <= sumArea * 1.45) {
+                        this._rasterizeRegion(grid, uMinX, uMaxX, uMinZ, uMaxZ, false);
+                    } else {
+                        for (let i = 0; i < count; i++) {
+                            const r = rects[i];
+                            this._rasterizeRegion(grid, r.minX, r.maxX, r.minZ, r.maxZ, false);
+                        }
+                    }
                 }
             }
 
@@ -303,10 +324,20 @@ export class TerritoryRenderer {
             this._minimapDirty = true;
         }
 
-        if (this._minimapCooldown <= 0 && (this._minimapDirty || (orbs && orbs.length > 0))) {
-            this._rasterizeMinimap(grid, orbs);
-            this._minimapDirty = false;
-            this._minimapCooldown = MINIMAP_UPDATE_INTERVAL_SEC;
+        if (this._minimapCooldown <= 0) {
+            let orbSig = 0;
+            if (orbs) {
+                for (let i = 0; i < orbs.length; i++) {
+                    const o = orbs[i];
+                    if (o.active) orbSig = (orbSig * 31 + o.id * 17 + o.gx * 7 + o.gz) | 0;
+                }
+            }
+            if (this._minimapDirty || orbSig !== this._lastOrbMiniSig) {
+                this._rasterizeMinimap(grid, orbs);
+                this._minimapDirty = false;
+                this._lastOrbMiniSig = orbSig;
+                this._minimapCooldown = MINIMAP_UPDATE_INTERVAL_SEC;
+            }
         }
     }
 
@@ -361,68 +392,92 @@ export class TerritoryRenderer {
                 const d = owner[row1 + gx1];
                 const outIdx = rowOut + px;
 
-                // Fast path: 95%+ of pixels sit inside uniform regions -> zero interpolation math
+                // Fast path: because the 2x2 center block holds 0.5625 weight (0.75 * 0.75) in our separable
+                // C1 bilinear-Gaussian kernel, uniform 2x2 blocks are mathematically guaranteed to have
+                // coverage = 255 (if owned) or 0 (if empty) under the [0.44 .. 0.56] contour ramp!
                 if (a === b && a === c && a === d) {
                     sample[outIdx] = a;
                     edgeCov[outIdx] = a > 0 && a !== CELL_OUTSIDE ? 255 : 0;
                     continue;
                 }
 
-                // Boundary pixel: compute exact bilinear weights across the 4 neighboring grid cells
+                // Boundary pixel: exact C1-continuous 4x4 separable bilinear-Gaussian iso-contour
+                // Eliminates grid stair-stepping completely with zero seams across cell edges
                 const tx = pxT[px];
-                const itx = 1 - tx;
-                const wA = itx * ity;
-                const wB = tx * ity;
-                const wC = itx * ty;
-                const wD = tx * ty;
+                const wx0 = 0.25 * (1 - tx);
+                const wx1 = 0.25 * (2 - tx);
+                const wx2 = 0.25 * (1 + tx);
+                const wx3 = 0.25 * tx;
 
-                // Accumulate weights for up to 4 candidate ids (treat CELL_OUTSIDE as empty for contour smoothing)
+                const wz0 = 0.25 * ity;
+                const wz1 = 0.25 * (2 - ty);
+                const wz2 = 0.25 * (1 + ty);
+                const wz3 = 0.25 * ty;
+
+                const xm = gx0 > 0 ? gx0 - 1 : 0;
+                const xp = gx1 + 1 < G ? gx1 + 1 : G - 1;
+                const rPrev = (gz0 > 0 ? gz0 - 1 : 0) * G;
+                const rNext = (gz1 + 1 < G ? gz1 + 1 : G - 1) * G;
+
                 const ca = a === CELL_OUTSIDE ? 0 : a;
                 const cb = b === CELL_OUTSIDE ? 0 : b;
                 const cc = c === CELL_OUTSIDE ? 0 : c;
                 const cd = d === CELL_OUTSIDE ? 0 : d;
 
+                const s00 = owner[rPrev + xm], s01 = owner[rPrev + gx0], s02 = owner[rPrev + gx1], s03 = owner[rPrev + xp];
+                const s10 = owner[row0 + xm],  s13 = owner[row0 + xp];
+                const s20 = owner[row1 + xm],  s23 = owner[row1 + xp];
+                const s30 = owner[rNext + xm], s31 = owner[rNext + gx0], s32 = owner[rNext + gx1], s33 = owner[rNext + xp];
+
+                // Zero-allocation inline candidate evaluation (no inner closure allocations per pixel!)
                 let bestId = 0;
                 let bestW = 0;
+                for (let ci = 0; ci < 4; ci++) {
+                    const cand = ci === 0 ? ca : ci === 1 ? cb : ci === 2 ? cc : cd;
+                    if (cand === 0) continue;
+                    if (ci === 1 && cand === ca) continue;
+                    if (ci === 2 && (cand === ca || cand === cb)) continue;
+                    if (ci === 3 && (cand === ca || cand === cb || cand === cc)) continue;
 
-                if (ca > 0) {
-                    let w = wA;
-                    if (cb === ca) w += wB;
-                    if (cc === ca) w += wC;
-                    if (cd === ca) w += wD;
+                    let w = 0;
+                    let rw = 0;
+                    if (s00 === cand) rw += wx0;
+                    if (s01 === cand) rw += wx1;
+                    if (s02 === cand) rw += wx2;
+                    if (s03 === cand) rw += wx3;
+                    w += rw * wz0;
+
+                    rw = 0;
+                    if (s10 === cand) rw += wx0;
+                    if (ca === cand) rw += wx1;
+                    if (cb === cand) rw += wx2;
+                    if (s13 === cand) rw += wx3;
+                    w += rw * wz1;
+
+                    rw = 0;
+                    if (s20 === cand) rw += wx0;
+                    if (cc === cand) rw += wx1;
+                    if (cd === cand) rw += wx2;
+                    if (s23 === cand) rw += wx3;
+                    w += rw * wz2;
+
+                    rw = 0;
+                    if (s30 === cand) rw += wx0;
+                    if (s31 === cand) rw += wx1;
+                    if (s32 === cand) rw += wx2;
+                    if (s33 === cand) rw += wx3;
+                    w += rw * wz3;
+
                     if (w > bestW) {
                         bestW = w;
-                        bestId = ca;
-                    }
-                }
-                if (cb > 0 && cb !== ca) {
-                    let w = wB;
-                    if (cc === cb) w += wC;
-                    if (cd === cb) w += wD;
-                    if (w > bestW) {
-                        bestW = w;
-                        bestId = cb;
-                    }
-                }
-                if (cc > 0 && cc !== ca && cc !== cb) {
-                    let w = wC;
-                    if (cd === cc) w += wD;
-                    if (w > bestW) {
-                        bestW = w;
-                        bestId = cc;
-                    }
-                }
-                if (cd > 0 && cd !== ca && cd !== cb && cd !== cc) {
-                    if (wD > bestW) {
-                        bestW = wD;
-                        bestId = cd;
+                        bestId = cand;
                     }
                 }
 
-                // Smooth 1.5px anti-aliased transition across the 0.50 iso-contour
-                if (bestId > 0 && bestW > 0.34) {
+                // Crisp organic anti-aliased edge ramp across the 0.50 iso-contour ([0.44 .. 0.56])
+                if (bestId > 0 && bestW > 0.44) {
                     sample[outIdx] = bestId;
-                    const cov = bestW >= 0.66 ? 255 : ((bestW - 0.34) * (255 / 0.32)) | 0;
+                    const cov = bestW >= 0.56 ? 255 : ((bestW - 0.44) * (255 / 0.12)) | 0;
                     edgeCov[outIdx] = cov > 255 ? 255 : cov < 0 ? 0 : cov;
                 } else {
                     sample[outIdx] = CELL_EMPTY;
@@ -496,8 +551,8 @@ export class TerritoryRenderer {
                     if (prevRem > 0) {
                         colBevelRem[px] = prevRem - 1;
                         if (hasTheme[prevBo] === 1) {
-                            // Soft bottom bevel fade for clean 3D slab depth
-                            const bevelAlpha = prevRem === 1 ? 155 : 235;
+                            // Soft graduated 4px southern bevel ramp for silky 3D slab depth
+                            const bevelAlpha = prevRem === 1 ? 92 : prevRem === 2 ? 158 : prevRem === 3 ? 212 : 242;
                             rgba32[idx] = blendRGBA32(floorCol, colBevel32[prevBo], bevelAlpha);
                         } else {
                             rgba32[idx] = floorCol;
@@ -532,7 +587,7 @@ export class TerritoryRenderer {
                 if (cov < 255) {
                     let underCol = floorCol;
                     if (prevRem > 0 && hasTheme[prevBo] === 1) {
-                        const bevelAlpha = prevRem === 1 ? 155 : 235;
+                        const bevelAlpha = prevRem === 1 ? 92 : prevRem === 2 ? 158 : prevRem === 3 ? 212 : 242;
                         underCol = blendRGBA32(floorCol, colBevel32[prevBo], bevelAlpha);
                     }
                     rgba32[idx] = blendRGBA32(underCol, terrCol, cov);
@@ -571,7 +626,10 @@ export class TerritoryRenderer {
                 const dst32 = this._subUpload32;
                 for (let row = 0; row < h; row++) {
                     const srcStart = (y + row) * T + x;
-                    dst32.set(src32.subarray(srcStart, srcStart + w), row * w);
+                    const dstStart = row * w;
+                    for (let col = 0; col < w; col++) {
+                        dst32[dstStart + col] = src32[srcStart + col];
+                    }
                 }
 
                 try {
