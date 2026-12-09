@@ -54,7 +54,7 @@ export const FRUIT_UNLOCK_RULES: readonly FruitUnlockRule[] = [
 ];
 export interface StorageBackend { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem?(key: string): void; }
 function getDefaultStorage(): StorageBackend | null { try { return typeof localStorage !== 'undefined' ? localStorage : null; } catch { return null; } }
-export function getQualityTextureRes(q: GraphicsQuality): number { return q === 'lite' ? 512 : q === 'balanced' ? 640 : 768; }
+export function getQualityTextureRes(q: GraphicsQuality): number { return q === 'lite' ? 512 : q === 'balanced' ? 768 : 1024; }
 const safeNumber = (v: unknown, fallback = 0, max = Number.MAX_SAFE_INTEGER): number => typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(0, v)) : fallback;
 const integer = (v: unknown, fallback = 0, max = Number.MAX_SAFE_INTEGER): number => Math.floor(safeNumber(v, fallback, max));
 

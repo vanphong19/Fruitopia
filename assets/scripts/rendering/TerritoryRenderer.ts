@@ -368,10 +368,11 @@ export class TerritoryRenderer {
         const pMinY = forceFullUpload ? 0 : Math.max(0, Math.floor((gMinZ - 2) / scale));
         const pMaxY = forceFullUpload ? T - 1 : Math.min(T - 1, Math.ceil((gMaxZ + 3) / scale));
 
-        // Pass 1: Smooth bilinear iso-contour sampling + sub-pixel anti-aliasing coverage
+        // Pass 1: Crisp, crack-free 2x2 bilinear iso-contour sampling
+        // Preserves 1-cell territory bridges 100% AND keeps touching-territory seams 100% solid (zero white cracks!)
         const sMinX = forceFullUpload ? 0 : Math.max(0, pMinX - 4);
         const sMaxX = forceFullUpload ? T - 1 : Math.min(T - 1, pMaxX + 4);
-        const sMinY = forceFullUpload ? 0 : Math.max(0, pMinY - 4);
+        const sMinY = forceFullUpload ? 0 : Math.max(0, pMinY - BEVEL_PX - 2);
         const sMaxY = forceFullUpload ? T - 1 : Math.min(T - 1, pMaxY + BEVEL_PX + 4);
 
         for (let py = sMinY; py <= sMaxY; py++) {
@@ -392,97 +393,66 @@ export class TerritoryRenderer {
                 const d = owner[row1 + gx1];
                 const outIdx = rowOut + px;
 
-                // Fast path: because the 2x2 center block holds 0.5625 weight (0.75 * 0.75) in our separable
-                // C1 bilinear-Gaussian kernel, uniform 2x2 blocks are mathematically guaranteed to have
-                // coverage = 255 (if owned) or 0 (if empty) under the [0.44 .. 0.56] contour ramp!
                 if (a === b && a === c && a === d) {
                     sample[outIdx] = a;
                     edgeCov[outIdx] = a > 0 && a !== CELL_OUTSIDE ? 255 : 0;
                     continue;
                 }
 
-                // Boundary pixel: exact C1-continuous 4x4 separable bilinear-Gaussian iso-contour
-                // Eliminates grid stair-stepping completely with zero seams across cell edges
                 const tx = pxT[px];
-                const wx0 = 0.25 * (1 - tx);
-                const wx1 = 0.25 * (2 - tx);
-                const wx2 = 0.25 * (1 + tx);
-                const wx3 = 0.25 * tx;
-
-                const wz0 = 0.25 * ity;
-                const wz1 = 0.25 * (2 - ty);
-                const wz2 = 0.25 * (1 + ty);
-                const wz3 = 0.25 * ty;
-
-                const xm = gx0 > 0 ? gx0 - 1 : 0;
-                const xp = gx1 + 1 < G ? gx1 + 1 : G - 1;
-                const rPrev = (gz0 > 0 ? gz0 - 1 : 0) * G;
-                const rNext = (gz1 + 1 < G ? gz1 + 1 : G - 1) * G;
+                const itx = 1 - tx;
+                const wA = itx * ity;
+                const wB = tx * ity;
+                const wC = itx * ty;
+                const wD = tx * ty;
 
                 const ca = a === CELL_OUTSIDE ? 0 : a;
                 const cb = b === CELL_OUTSIDE ? 0 : b;
                 const cc = c === CELL_OUTSIDE ? 0 : c;
                 const cd = d === CELL_OUTSIDE ? 0 : d;
 
-                const s00 = owner[rPrev + xm], s01 = owner[rPrev + gx0], s02 = owner[rPrev + gx1], s03 = owner[rPrev + xp];
-                const s10 = owner[row0 + xm],  s13 = owner[row0 + xp];
-                const s20 = owner[row1 + xm],  s23 = owner[row1 + xp];
-                const s30 = owner[rNext + xm], s31 = owner[rNext + gx0], s32 = owner[rNext + gx1], s33 = owner[rNext + xp];
+                let totalOwnedW = 0;
+                if (ca > 0) totalOwnedW += wA;
+                if (cb > 0) totalOwnedW += wB;
+                if (cc > 0) totalOwnedW += wC;
+                if (cd > 0) totalOwnedW += wD;
 
-                // Zero-allocation inline candidate evaluation (no inner closure allocations per pixel!)
-                let bestId = 0;
-                let bestW = 0;
-                for (let ci = 0; ci < 4; ci++) {
-                    const cand = ci === 0 ? ca : ci === 1 ? cb : ci === 2 ? cc : cd;
-                    if (cand === 0) continue;
-                    if (ci === 1 && cand === ca) continue;
-                    if (ci === 2 && (cand === ca || cand === cb)) continue;
-                    if (ci === 3 && (cand === ca || cand === cb || cand === cc)) continue;
-
-                    let w = 0;
-                    let rw = 0;
-                    if (s00 === cand) rw += wx0;
-                    if (s01 === cand) rw += wx1;
-                    if (s02 === cand) rw += wx2;
-                    if (s03 === cand) rw += wx3;
-                    w += rw * wz0;
-
-                    rw = 0;
-                    if (s10 === cand) rw += wx0;
-                    if (ca === cand) rw += wx1;
-                    if (cb === cand) rw += wx2;
-                    if (s13 === cand) rw += wx3;
-                    w += rw * wz1;
-
-                    rw = 0;
-                    if (s20 === cand) rw += wx0;
-                    if (cc === cand) rw += wx1;
-                    if (cd === cand) rw += wx2;
-                    if (s23 === cand) rw += wx3;
-                    w += rw * wz2;
-
-                    rw = 0;
-                    if (s30 === cand) rw += wx0;
-                    if (s31 === cand) rw += wx1;
-                    if (s32 === cand) rw += wx2;
-                    if (s33 === cand) rw += wx3;
-                    w += rw * wz3;
-
-                    if (w > bestW) {
-                        bestW = w;
-                        bestId = cand;
-                    }
-                }
-
-                // Crisp organic anti-aliased edge ramp across the 0.50 iso-contour ([0.44 .. 0.56])
-                if (bestId > 0 && bestW > 0.44) {
-                    sample[outIdx] = bestId;
-                    const cov = bestW >= 0.56 ? 255 : ((bestW - 0.44) * (255 / 0.12)) | 0;
-                    edgeCov[outIdx] = cov > 255 ? 255 : cov < 0 ? 0 : cov;
-                } else {
+                if (totalOwnedW <= 0.34) {
                     sample[outIdx] = CELL_EMPTY;
                     edgeCov[outIdx] = 0;
+                    continue;
                 }
+
+                // Pick dominant positive owner among the 4 bilinear corners (zero allocations)
+                let bestId = 0;
+                let bestW = 0;
+                if (ca > 0) {
+                    let w = wA;
+                    if (cb === ca) w += wB;
+                    if (cc === ca) w += wC;
+                    if (cd === ca) w += wD;
+                    if (w > bestW) { bestW = w; bestId = ca; }
+                }
+                if (cb > 0 && cb !== ca) {
+                    let w = wB;
+                    if (cc === cb) w += wC;
+                    if (cd === cb) w += wD;
+                    if (w > bestW) { bestW = w; bestId = cb; }
+                }
+                if (cc > 0 && cc !== ca && cc !== cb) {
+                    let w = wC;
+                    if (cd === cc) w += wD;
+                    if (w > bestW) { bestW = w; bestId = cc; }
+                }
+                if (cd > 0 && cd !== ca && cd !== cb && cd !== cc) {
+                    if (wD > bestW) { bestW = wD; bestId = cd; }
+                }
+
+                sample[outIdx] = bestId;
+                // Coverage is driven by `totalOwnedW` so borders between two touching territories
+                // remain 100% solid (cov=255), while borders against empty floor anti-alias smoothly!
+                const cov = totalOwnedW >= 0.66 ? 255 : ((totalOwnedW - 0.34) * (255 / 0.32)) | 0;
+                edgeCov[outIdx] = cov > 255 ? 255 : cov < 0 ? 0 : cov;
             }
         }
 
@@ -634,6 +604,9 @@ export class TerritoryRenderer {
 
                 try {
                     const region = this._copyRegion;
+                    region.buffOffset = 0;
+                    region.buffStride = 0;
+                    region.buffTexHeight = 0;
                     region.texOffset.x = x;
                     region.texOffset.y = y;
                     region.texExtent.width = w;

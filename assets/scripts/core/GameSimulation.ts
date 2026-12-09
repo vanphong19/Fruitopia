@@ -876,7 +876,10 @@ export class GameSimulation {
                     break;
                 }
 
-                if (cellOwner === c.territoryOwnerId) {
+                // Re-read cell owner AFTER potential trail-cut elimination because transferOwner
+                // may have just converted the victim's territory directly into `c.territoryOwnerId`!
+                const currentCellOwner = this.grid.ownerGrid[idx];
+                if (currentCellOwner === c.territoryOwnerId) {
                     if (c.outside) {
                         this._completeCapture(c);
                     }
@@ -886,7 +889,9 @@ export class GameSimulation {
                     if (!c.outside) {
                         c.trailPoints.length = 0;
                         c.trailPoints.push({ x: c.homeX, z: c.homeZ });
-                        c.trailPoints.push({ x: c.x, z: c.z });
+                        if ((c.x - c.homeX) * (c.x - c.homeX) + (c.z - c.homeZ) * (c.z - c.homeZ) > 0.0036) {
+                            c.trailPoints.push({ x: c.x, z: c.z });
+                        }
                         c.outside = true;
                     }
                     if (this.grid.trailGrid[idx] !== c.id) {

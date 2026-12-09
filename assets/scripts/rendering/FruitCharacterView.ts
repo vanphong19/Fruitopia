@@ -688,11 +688,12 @@ export class FruitCharacterView {
         shadowMr.setMaterial(this._sharedShadowMat, 0);
         root.addChild(shadowNode);
 
-        // 2. Forward directional ground chevron (+Z front)
+        // 2. Forward directional ground chevron (+Z front) — shown only for player so bots stay clean
         const chevronNode = new Node('DirectionChevron');
         const chevronMr = chevronNode.addComponent(MeshRenderer);
         chevronMr.mesh = this._sharedChevronMesh;
         chevronMr.setSharedMaterial(this._getOrCreateChevronMaterial(c.theme), 0);
+        chevronNode.active = !c.isBot;
         root.addChild(chevronNode);
 
         // 3. Animation pivot holding the auto-fitted, batched GLB fruit model

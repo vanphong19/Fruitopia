@@ -1018,4 +1018,48 @@ test('28. Safe bot respawn avoids dropping bots on top of player in crowded Smal
     assert.ok(distFromPlayer > 4.0, `Respawned bot must stay clear of player, got dist=${distFromPlayer.toFixed(2)}`);
 });
 
+test('29. Slicing a rival on their own territory transfers 100% of their cells and closes killer trail immediately', () => {
+    const sim = new GameSimulation({ ...GameConfig, ORBS_ENABLED: false }, new SeededRandom(2901));
+    sim.startMatch('strawberry', 'You');
+    const p = sim.player!;
+    const bot = sim.contestants.find((c) => c.isBot && c.alive)!;
+
+    // Place bot base adjacent to player, put bot trail cell right on bot's own territory edge
+    const bgx = sim.grid.centerCell + 26;
+    const bgz = sim.grid.centerCell;
+    sim.grid.clearOwner(bot.id);
+    sim.grid.stampCircle(bgx, bgz, 10, bot.territoryOwnerId);
+    const botCellsBefore = sim.grid.getOwnerCellCount(bot.id);
+    assert.ok(botCellsBefore > 200);
+
+    const cutGx = bgx - 8;
+    const cutIdx = sim.grid.indexOf(cutGx, bgz);
+    assert.equal(sim.grid.ownerGrid[cutIdx], bot.territoryOwnerId, 'Cut cell must initially belong to bot');
+    sim.grid.setTrailCell(cutIdx, bot.id);
+    bot.outside = true;
+
+    // Drive player from outside straight across cutIdx
+    const startW = sim.grid.gridToWorld(cutGx - 2, bgz);
+    p.x = startW.wx;
+    p.z = startW.wz;
+    p.prevX = p.x;
+    p.prevZ = p.z;
+    p.prevGx = cutGx - 2;
+    p.prevGz = bgz;
+    p.outside = true;
+    sim.grid.setTrailCell(sim.grid.indexOf(cutGx - 2, bgz), p.id);
+    p.trailCells.push(sim.grid.indexOf(cutGx - 2, bgz));
+    p.angle = 0;
+    p.targetAngle = 0;
+
+    for (let i = 0; i < 6 && bot.alive; i++) {
+        sim.step(1 / 60);
+    }
+    assert.equal(bot.alive, false, 'Bot must be eliminated by trail slice');
+    assert.equal(sim.grid.getOwnerCellCount(bot.id), 0, 'Bot must have 0 cells remaining');
+    assert.equal(sim.grid.ownerGrid[cutIdx], p.territoryOwnerId, 'Bot cell must belong to player');
+    assert.equal(p.outside, false, 'Player trail must close immediately upon conquering cell under feet');
+    assert.equal(sim.grid.trailGrid[cutIdx], 0, 'No stray player trail may remain on newly conquered territory');
+});
+
 console.log(`\nALL ${passed}/${passed} CORE SIMULATION TESTS PASSED!`);
